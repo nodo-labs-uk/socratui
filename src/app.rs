@@ -1269,6 +1269,7 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let page = chat.view.max(2) - 1;
         let half = (chat.view / 2).max(1);
+        let typing = chat.insert && !chat.read_only;
 
         // Keys that work in both modes.
         match key.code {
@@ -1277,7 +1278,8 @@ impl App {
             KeyCode::Up => chat.scroll = chat.scroll.saturating_add(1),
             KeyCode::Down => chat.scroll = chat.scroll.saturating_sub(1),
             KeyCode::Char('d') if ctrl => chat.scroll = chat.scroll.saturating_sub(half),
-            KeyCode::Char('u') if ctrl => chat.scroll = chat.scroll.saturating_add(half),
+            // While typing, Ctrl+U deletes to the start of the line instead.
+            KeyCode::Char('u') if ctrl && !typing => chat.scroll = chat.scroll.saturating_add(half),
             KeyCode::Char('r') if ctrl => {
                 if chat.error.is_some() && !chat.read_only {
                     self.request();
@@ -1302,7 +1304,7 @@ impl App {
                     },
                 };
             }
-            _ if chat.insert && !chat.read_only => match key.code {
+            _ if typing => match key.code {
                 KeyCode::Esc => chat.insert = false,
                 KeyCode::Char('j') if ctrl => chat.input.insert('\n'),
                 KeyCode::Enter if alt => chat.input.insert('\n'),
@@ -1315,6 +1317,26 @@ impl App {
                 }
                 _ => edit_key(&mut chat.input, key),
             },
+            // Normal mode moves the cursor in the answer box, as vim does.
+            KeyCode::Char(c) if !chat.read_only && !ctrl && "hlwbe0^$xDI".contains(c) => {
+                let input = &mut chat.input;
+                match c {
+                    'h' => input.left(),
+                    'l' => input.right(),
+                    'w' => input.word_forward(),
+                    'b' => input.word_back(),
+                    'e' => input.word_end(),
+                    '0' => input.home(),
+                    '^' => input.first_non_blank(),
+                    '$' => input.end(),
+                    'x' => input.delete(),
+                    'D' => input.delete_to_line_end(),
+                    _ => {
+                        input.first_non_blank();
+                        chat.insert = true;
+                    }
+                }
+            }
             // Normal mode, and every past session.
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') => return self.leave_chat(),
             KeyCode::Char('j') => chat.scroll = chat.scroll.saturating_sub(1),
@@ -1431,10 +1453,18 @@ impl App {
 
 fn edit_key(input: &mut Input, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
     match key.code {
         KeyCode::Char('w') if ctrl => input.delete_word(),
         KeyCode::Char('u') if ctrl => input.delete_to_line_start(),
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => input.insert(c),
+        KeyCode::Char('k') if ctrl => input.delete_to_line_end(),
+        KeyCode::Char('a') if ctrl => input.home(),
+        KeyCode::Char('e') if ctrl => input.end(),
+        KeyCode::Char('b') if alt => input.word_back(),
+        KeyCode::Char('f') if alt => input.word_forward(),
+        KeyCode::Left if ctrl || alt => input.word_back(),
+        KeyCode::Right if ctrl || alt => input.word_forward(),
+        KeyCode::Char(c) if !ctrl && !alt => input.insert(c),
         KeyCode::Backspace => input.backspace(),
         KeyCode::Delete => input.delete(),
         KeyCode::Left => input.left(),
@@ -1752,20 +1782,39 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ctrl_u_and_d_scroll_while_typing() {
+    fn answer_box_edits_like_readline_and_vim() {
         let mut app = app_with_plan("scroll", Some(ONE_SKILL));
         press(&mut app, KeyCode::Char('p'));
         press(&mut app, KeyCode::Enter);
-        press(&mut app, KeyCode::Char('x'));
+        for c in "one two".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
         let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
         let chat = |app: &App| match &app.screen {
             Screen::Chat(chat) => (chat.insert, chat.scroll, chat.input.text()),
             _ => panic!("not in a chat"),
         };
+        // Insert mode: Ctrl+A, Ctrl+K and Ctrl+U edit; Ctrl+D and PgUp scroll.
+        app.on_event(ctrl('a')).unwrap();
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(chat(&app), (true, 0, ">one two".to_string()));
+        app.on_event(ctrl('k')).unwrap();
+        assert_eq!(chat(&app), (true, 0, ">".to_string()));
         app.on_event(ctrl('u')).unwrap();
-        assert_eq!(chat(&app), (true, 1, "x".to_string()));
+        assert_eq!(chat(&app), (true, 0, String::new()));
+        press(&mut app, KeyCode::PageUp);
         app.on_event(ctrl('d')).unwrap();
-        assert_eq!(chat(&app), (true, 0, "x".to_string()));
+        assert_eq!(chat(&app).1, 0);
+        // Normal mode: motions move the cursor, Ctrl+U scrolls, h stays.
+        for c in "one two".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Esc);
+        for c in ['b', 'h', 'x', '0', 'x'] {
+            press(&mut app, KeyCode::Char(c));
+        }
+        app.on_event(ctrl('u')).unwrap();
+        assert_eq!(chat(&app), (false, 1, "netwo".to_string()));
     }
 
     #[test]

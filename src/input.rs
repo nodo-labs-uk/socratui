@@ -66,6 +66,58 @@ impl Input {
         }
     }
 
+    /// Vim's `^`: the first non-blank character of the line.
+    pub fn first_non_blank(&mut self) {
+        self.home();
+        while self.cursor < self.chars.len() && matches!(self.chars[self.cursor], ' ' | '\t') {
+            self.cursor += 1;
+        }
+    }
+
+    /// Vim's `W`: the start of the next word. Words are split by whitespace.
+    pub fn word_forward(&mut self) {
+        let n = self.chars.len();
+        while self.cursor < n && !self.chars[self.cursor].is_whitespace() {
+            self.cursor += 1;
+        }
+        while self.cursor < n && self.chars[self.cursor].is_whitespace() {
+            self.cursor += 1;
+        }
+    }
+
+    /// Vim's `B`: the start of this word, or of the one before.
+    pub fn word_back(&mut self) {
+        while self.cursor > 0 && self.chars[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+        }
+        while self.cursor > 0 && !self.chars[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+        }
+    }
+
+    /// Vim's `E`: the last character of this word, or of the next one.
+    pub fn word_end(&mut self) {
+        let n = self.chars.len();
+        let mut i = self.cursor + 1;
+        while i < n && self.chars[i].is_whitespace() {
+            i += 1;
+        }
+        while i + 1 < n && !self.chars[i + 1].is_whitespace() {
+            i += 1;
+        }
+        if i < n {
+            self.cursor = i;
+        }
+    }
+
+    /// Ctrl-K: deletes from the cursor to the end of the line.
+    pub fn delete_to_line_end(&mut self) {
+        let start = self.cursor;
+        self.end();
+        self.chars.drain(start..self.cursor);
+        self.cursor = start;
+    }
+
     /// Ctrl-W: deletes the word before the cursor, and the spaces after it.
     pub fn delete_word(&mut self) {
         let end = self.cursor;
@@ -202,5 +254,31 @@ mod tests {
         // At the start of a line, Ctrl-W joins it to the line before.
         input.delete_word();
         assert_eq!(input.text(), "first line");
+    }
+
+    #[test]
+    fn moves_by_words_and_deletes_to_line_end() {
+        let mut input = Input::default();
+        input.insert_str("  one two\nthree");
+        input.word_back();
+        assert_eq!(input.cursor, 10);
+        input.word_back();
+        assert_eq!(input.cursor, 6);
+        input.word_end();
+        assert_eq!(input.cursor, 8);
+        input.word_end();
+        assert_eq!(input.cursor, 14);
+        input.cursor = 0;
+        input.word_forward();
+        assert_eq!(input.cursor, 2);
+        input.word_forward();
+        assert_eq!(input.cursor, 6);
+        input.end();
+        input.first_non_blank();
+        assert_eq!(input.cursor, 2);
+        input.word_forward();
+        input.delete_to_line_end();
+        assert_eq!(input.text(), "  one \nthree");
+        assert_eq!(input.cursor, 6);
     }
 }
