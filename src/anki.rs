@@ -61,6 +61,12 @@ pub fn add_card(url: &str, deck: &str, card: &Card) -> Result<bool, String> {
     }
 }
 
+/// Starts a sync with AnkiWeb, so the cards reach Anki's other devices. Anki
+/// runs it in the background.
+pub fn sync(url: &str) -> Result<(), String> {
+    call(url, "sync", json!({})).map(|_| ())
+}
+
 /// A stand-in for AnkiConnect, for tests: it answers each call with what
 /// `answer` returns for the request, and records the requests.
 #[cfg(test)]

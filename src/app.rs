@@ -957,6 +957,11 @@ impl App {
                 cards(added)
             ),
         };
+        if sent.added > 0
+            && let Err(e) = anki::sync(&self.anki_url)
+        {
+            self.status += &format!(" It did not sync with AnkiWeb: {e}");
+        }
         Ok(())
     }
 
@@ -2054,6 +2059,14 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(app.status, "Every flashcard is in Anki already.");
         assert_eq!(sent_to(&seen.lock().unwrap()).len(), 4);
+        // A sync follows each export that added cards, and only those.
+        let syncs = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["action"] == "sync")
+            .count();
+        assert_eq!(syncs, 2);
     }
 
     #[test]
