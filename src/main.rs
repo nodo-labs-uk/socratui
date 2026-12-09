@@ -51,10 +51,14 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("anki-login") {
         let anki = anki::Anki::new(&data_dir);
         return anki.login().map_err(|e| {
-            anyhow::anyhow!(
-                "{e}. It needs a Python with Anki's library: pip install anki, \
-                 or set anki_python in config.json to one that has it."
-            )
+            if e.starts_with("could not run") {
+                anyhow::anyhow!(
+                    "{e}. The login needs a Python with Anki's library: pip install anki, \
+                     or set anki_python in config.json to one that has it."
+                )
+            } else {
+                anyhow::anyhow!(e)
+            }
         });
     }
     let db = db::Db::open(&data_dir.join("socratui.db"))?;
