@@ -144,13 +144,15 @@ fn key_hints(app: &App) -> Line<'static> {
                 vec![
                     ("Enter", "send"),
                     ("Alt+Enter", "new line"),
-                    ("Ctrl+D Ctrl+U", "half page"),
+                    ("Ctrl+A Ctrl+E", "line start, end"),
+                    ("PgUp PgDn", "scroll"),
                     ("Ctrl+F", "make flashcards"),
                     ("Esc", "normal mode"),
                 ]
             } else {
                 vec![
                     ("i", "type"),
+                    ("h l w b", "move in answer"),
                     ("j k", "scroll"),
                     ("Ctrl+D Ctrl+U", "half page"),
                     ("gg G", "top, end"),
@@ -554,9 +556,6 @@ fn draw_chat(f: &mut Frame, area: Rect, chat: &mut Chat) {
             .title(Line::styled(" NORMAL · i to type ", bold().fg(Color::Yellow)).right_aligned());
     }
     f.render_widget(Paragraph::new(shown).block(block), input);
-    if !chat.insert {
-        return;
-    }
     f.set_cursor_position((
         input.x + 1 + cursor.0 as u16,
         input.y + 1 + (cursor.1 - first_row) as u16,

@@ -167,25 +167,34 @@ The arrows and `PgUp` `PgDn` work everywhere too.
 |---|---|
 | `Enter` | send your answer |
 | `Alt+Enter`, `Ctrl+J` | new line |
+| `Ctrl+A` `Ctrl+E` | start, end of the line |
+| `Alt+B` `Alt+F`, `Ctrl+←` `Ctrl+→` | a word back, forward |
 | `Ctrl+W` | delete the word before the cursor |
-| `Ctrl+D` `Ctrl+U` | scroll half a page down, up |
+| `Ctrl+U` `Ctrl+K` | delete to the start, to the end of the line |
+| `Ctrl+D`, `PgUp` `PgDn` | scroll half a page down; a page up, down |
 | `Ctrl+F` | make flashcards for what you have covered |
 | `Ctrl+O` | open the latest graph as a picture |
 | `Ctrl+R` | retry after an error |
 | `Esc` | normal mode |
 
+The editing keys from `Ctrl+A` to `Ctrl+K` work in every text box.
+
 **Chat, normal mode**
 
 | Key | What it does |
 |---|---|
-| `i` `a` `A` | type: at the cursor, after it, at the end |
+| `i` `a` `I` `A` | type: at the cursor, after it, at the line start, at the end |
+| `h` `l` | move the cursor in your answer left, right |
+| `w` `b` `e` | next word, word back, end of the word |
+| `0` `^` `$` | start of the line, first character, end |
+| `x` `D` | delete the character, delete to the end of the line |
 | `j` `k` | scroll a line |
 | `Ctrl+D` `Ctrl+U` | half a page down, up |
 | `gg` `G` | top, end |
 | `Ctrl+F` | make flashcards for what you have covered |
 | `Ctrl+O` | open the latest graph as a picture |
 | `m` | choose the model |
-| `h` `q` `Esc` | back |
+| `q` `Esc` | back (`h` too, in a past session) |
 
 **Flashcards**
 
