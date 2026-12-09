@@ -1020,9 +1020,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             while lines.len() < PICKER_ROWS + 3 {
                 lines.push(Line::default());
             }
-            let note = match picker.sending {
-                Some(_) => "Later exports use this deck. a on the home screen changes it.",
-                None => "",
+            let note = if picker.sending {
+                "Later exports use this deck. a on the home screen changes it."
+            } else {
+                ""
             };
             lines.push(Line::styled(note, dim()));
             lines.push(hints(&[

@@ -1,114 +1,159 @@
-//! Sends flashcards straight into Anki desktop through the AnkiConnect add-on,
-//! which serves an HTTP API while Anki is open.
+//! Adds flashcards to an Anki collection with Anki's own Python library, and
+//! syncs it with AnkiWeb. Socratui keeps its own copy of the collection, so
+//! the Anki app does not need to run on this machine.
 
 use crate::db::Card;
 use crate::export::{field, tags};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-pub const URL: &str = "http://127.0.0.1:8765";
+/// The script that talks to Anki's library. It ships inside the binary.
+const HELPER: &str = include_str!("anki_helper.py");
 
-/// Calls one AnkiConnect action and returns its result.
-fn call(url: &str, action: &str, params: Value) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(2))
-        .timeout_read(Duration::from_secs(15))
-        .build();
-    let body: Value = agent
-        .post(url)
-        .send_json(json!({"action": action, "version": 6, "params": params}))
-        .map_err(|e| e.to_string())?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    match body["error"].as_str() {
-        Some(error) => Err(error.to_string()),
-        None => Ok(body["result"].clone()),
-    }
+pub struct Anki {
+    /// A Python that has Anki's library (`pip install anki`).
+    pub python: String,
+    /// Holds the collection, the AnkiWeb login key and the script.
+    pub dir: PathBuf,
 }
 
-/// Anki's deck names. An error means Anki is closed or has no AnkiConnect.
-pub fn decks(url: &str) -> Result<Vec<String>, String> {
-    let result = call(url, "deckNames", json!({}))?;
-    let mut decks: Vec<String> = result
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|d| d.as_str().map(String::from))
-        .collect();
-    decks.sort();
-    Ok(decks)
-}
-
-/// Creates the deck; a deck that already exists is left as it is.
-pub fn create_deck(url: &str, deck: &str) -> Result<(), String> {
-    call(url, "createDeck", json!({"deck": deck})).map(|_| ())
-}
-
-/// Adds the card as a Basic note. `Ok(false)` means the deck already has a
-/// note with the same front.
-pub fn add_card(url: &str, deck: &str, card: &Card) -> Result<bool, String> {
-    let note = json!({
-        "deckName": deck,
-        "modelName": "Basic",
-        "fields": {"Front": field(&card.front), "Back": field(&card.back)},
-        "tags": tags(card),
-        "options": {"allowDuplicate": false, "duplicateScope": "deck"},
-    });
-    match call(url, "addNote", json!({"note": note})) {
-        Ok(_) => Ok(true),
-        Err(e) if e.contains("duplicate") => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Starts a sync with AnkiWeb, so the cards reach Anki's other devices. Anki
-/// runs it in the background.
-pub fn sync(url: &str) -> Result<(), String> {
-    call(url, "sync", json!({})).map(|_| ())
-}
-
-/// A stand-in for AnkiConnect, for tests: it answers each call with what
-/// `answer` returns for the request, and records the requests.
-#[cfg(test)]
-pub fn fake_server(
-    answer: impl Fn(&Value) -> Value + Send + 'static,
-) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log = seen.clone();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line.trim().is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            let reply = answer(&request).to_string();
-            log.lock().unwrap().push(request);
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
+impl Anki {
+    /// The Python comes from `anki_python` in config.json, or is `python3`.
+    pub fn new(data_dir: &Path) -> Self {
+        let python = crate::provider::read_config(&data_dir.join(crate::app::CONFIG_FILE))
+            .ok()
+            .and_then(|c| c["anki_python"].as_str().map(String::from))
+            .unwrap_or_else(|| "python3".into());
+        Self {
+            python,
+            dir: data_dir.join("anki"),
         }
-    });
-    (url, seen)
+    }
+
+    pub fn logged_in(&self) -> bool {
+        self.dir.join("auth.json").exists()
+    }
+
+    fn command(&self, action: &str) -> Result<Command, String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let script = self.dir.join("anki_helper.py");
+        if std::fs::read_to_string(&script).ok().as_deref() != Some(HELPER) {
+            std::fs::write(&script, HELPER).map_err(|e| e.to_string())?;
+        }
+        let mut command = Command::new(&self.python);
+        command.arg(script).arg(&self.dir).arg(action);
+        Ok(command)
+    }
+
+    /// Runs the script for `action` with `input` on stdin, and parses what it prints.
+    fn run(&self, action: &str, input: &Value) -> Result<Value, String> {
+        let mut child = self
+            .command(action)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("could not run {}: {e}", self.python))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(input.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            let message = String::from_utf8_lossy(&out.stderr);
+            // A traceback's last line says what went wrong.
+            let last = message.lines().rev().find(|l| !l.trim().is_empty());
+            return Err(last.unwrap_or("the Anki script failed").trim().to_string());
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("the Anki script said: {e}"))
+    }
+
+    /// Asks for the AnkiWeb login on the terminal and downloads the collection.
+    pub fn login(&self) -> Result<(), String> {
+        let status = self
+            .command("login")?
+            .status()
+            .map_err(|e| format!("could not run {}: {e}", self.python))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("the login did not finish".into())
+        }
+    }
+
+    pub fn decks(&self) -> Result<Vec<String>, String> {
+        let decks = self.run("decks", &Value::Null)?;
+        Ok(decks
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d.as_str().map(String::from))
+            .collect())
+    }
+
+    /// Adds each card to its deck and syncs. For each card, `true` means it
+    /// was added and `false` that the collection had a card with its front.
+    pub fn add(&self, cards: &[(String, Card)]) -> Result<Vec<bool>, String> {
+        let input: Vec<Value> = cards
+            .iter()
+            .map(|(deck, card)| {
+                json!({
+                    "deck": deck,
+                    "front": field(&card.front),
+                    "back": field(&card.back),
+                    "tags": tags(card),
+                })
+            })
+            .collect();
+        let results = self.run("add", &Value::Array(input))?;
+        let added: Vec<bool> = results
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| r == "added")
+            .collect();
+        if added.len() != cards.len() {
+            return Err("the Anki script did not answer for every card".into());
+        }
+        Ok(added)
+    }
+}
+
+/// An `Anki` whose Python is a stand-in script, for tests. It logs each
+/// action and the cards it is sent, has the decks Default and Spanish, and
+/// treats a front of "old" as a card the collection has.
+#[cfg(test)]
+pub fn fake(dir: &Path) -> Anki {
+    std::fs::create_dir_all(dir.join("anki")).unwrap();
+    let python = dir.join("fake-python");
+    std::fs::write(
+        &python,
+        r#"#!/usr/bin/env python3
+import json, sys
+folder, action = sys.argv[2], sys.argv[3]
+log = open(folder + "/log", "a")
+if action == "decks":
+    print(json.dumps(["Default", "Spanish"]))
+    log.write("decks\n")
+elif action == "add":
+    cards = json.load(sys.stdin)
+    log.write("add " + json.dumps(cards) + "\n")
+    print(json.dumps(["present" if c["front"] == "old" else "added" for c in cards]))
+else:
+    sys.exit("unknown action " + action)
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(dir.join("anki/auth.json"), "{}").unwrap();
+    Anki {
+        python: python.to_string_lossy().into(),
+        dir: dir.join("anki"),
+    }
 }
 
 #[cfg(test)]
@@ -116,42 +161,55 @@ mod tests {
     use super::*;
     use crate::srs::Sched;
 
-    #[test]
-    fn adds_notes_and_treats_duplicates_as_present() {
-        let (url, seen) = fake_server(|request| match request["action"].as_str() {
-            Some("deckNames") => json!({"result": ["Spanish", "Default"], "error": null}),
-            Some("addNote") if request["params"]["note"]["fields"]["Front"] == "Old" => {
-                json!({"result": null, "error": "cannot create note because it is a duplicate"})
-            }
-            Some("addNote") => json!({"result": 1, "error": null}),
-            _ => json!({"result": null, "error": "unsupported action"}),
-        });
-        assert_eq!(decks(&url).unwrap(), ["Default", "Spanish"]);
-        let mut card = Card {
+    fn card(front: &str) -> Card {
+        Card {
             id: 1,
             topic_id: 1,
             topic_title: "Rust".into(),
             subskill: None,
-            front: "a < b?".into(),
+            front: front.into(),
             back: "yes".into(),
             sched: Sched::default(),
-        };
-        assert_eq!(add_card(&url, "Rust", &card), Ok(true));
-        let note = seen.lock().unwrap()[1]["params"]["note"].clone();
-        assert_eq!(note["deckName"], "Rust");
-        assert_eq!(note["fields"]["Front"], "a &lt; b?");
-        assert_eq!(note["tags"], json!(["socratui", "rust"]));
-        card.front = "Old".into();
-        assert_eq!(add_card(&url, "Rust", &card), Ok(false));
+        }
+    }
+
+    #[test]
+    fn sends_cards_as_html_with_tags() {
+        let dir = std::env::temp_dir().join(format!("socratui-anki-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let anki = fake(&dir);
+        assert!(anki.logged_in());
+        assert_eq!(anki.decks().unwrap(), ["Default", "Spanish"]);
+        let cards = [
+            ("Rust".to_string(), card("a < b?")),
+            ("Rust".into(), card("old")),
+        ];
+        assert_eq!(anki.add(&cards).unwrap(), [true, false]);
+        let log = std::fs::read_to_string(dir.join("anki/log")).unwrap();
+        let sent: Value =
+            serde_json::from_str(log.lines().last().unwrap().strip_prefix("add ").unwrap())
+                .unwrap();
+        assert_eq!(sent[0]["front"], "a &lt; b?");
+        assert_eq!(sent[0]["tags"], json!(["socratui", "rust"]));
+        // The real script is written next to the collection.
         assert_eq!(
-            create_deck(&url, "x"),
-            Err("unsupported action".to_string())
+            std::fs::read_to_string(dir.join("anki/anki_helper.py")).unwrap(),
+            HELPER
         );
     }
 
     #[test]
-    fn a_closed_anki_is_an_error() {
-        // Nothing listens on port 9 (discard) on a test machine.
-        assert!(decks("http://127.0.0.1:9").is_err());
+    fn a_failing_script_reports_its_last_line() {
+        let dir = std::env::temp_dir().join(format!("socratui-anki-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut anki = fake(&dir);
+        assert_eq!(
+            anki.run("nonsense", &Value::Null),
+            Err("unknown action nonsense".to_string())
+        );
+        anki.python = "/nonexistent/python".into();
+        assert!(anki.decks().unwrap_err().starts_with("could not run"));
+        std::fs::remove_file(dir.join("anki/auth.json")).unwrap();
+        assert!(!anki.logged_in());
     }
 }

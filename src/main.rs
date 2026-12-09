@@ -48,6 +48,15 @@ fn main() -> Result<()> {
         }
     };
     std::fs::create_dir_all(&data_dir)?;
+    if std::env::args().nth(1).as_deref() == Some("anki-login") {
+        let anki = anki::Anki::new(&data_dir);
+        return anki.login().map_err(|e| {
+            anyhow::anyhow!(
+                "{e}. It needs a Python with Anki's library: pip install anki, \
+                 or set anki_python in config.json to one that has it."
+            )
+        });
+    }
     let db = db::Db::open(&data_dir.join("socratui.db"))?;
     // Saved settings win over keys in the environment. With neither, the app asks.
     let mut provider = provider::Provider::load(&data_dir.join(app::CONFIG_FILE))

@@ -183,16 +183,8 @@ pub struct DeckPicker {
     pub decks: Vec<String>,
     /// Index into `rows()`.
     pub selected: usize,
-    /// The picker opened from an export, which carries on once a deck is
-    /// chosen. The counts are what the export has sent so far.
-    pub sending: Option<Sent>,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct Sent {
-    pub added: usize,
-    /// Cards Anki had already, which are not added again.
-    pub present: usize,
+    /// The picker opened from an export, which carries on once a deck is chosen.
+    pub sending: bool,
 }
 
 impl DeckPicker {
@@ -353,8 +345,8 @@ pub struct App {
     /// The first key of a two-key command such as `gg` or `dd`.
     pending: Option<char>,
     data_dir: PathBuf,
-    /// Where AnkiConnect listens while Anki desktop is open.
-    anki_url: String,
+    /// Socratui's copy of the Anki collection, synced with AnkiWeb.
+    anki: anki::Anki,
     models_tx: Sender<(u64, Result<Vec<String>, String>)>,
     models_rx: Receiver<(u64, Result<Vec<String>, String>)>,
     tx: Sender<(u64, StreamEvent)>,
@@ -424,8 +416,8 @@ impl App {
             quit: false,
             plan_enabled: plan::plan_enabled(&data_dir),
             pending: None,
+            anki: anki::Anki::new(&data_dir),
             data_dir,
-            anki_url: anki::URL.to_string(),
             models_tx,
             models_rx,
             tx,
@@ -871,7 +863,7 @@ impl App {
             KeyCode::Char('e') => self.export()?,
             KeyCode::Char('a') => {
                 if let Some((id, title)) = topic {
-                    self.open_deck_picker(id, title, None)?;
+                    self.open_deck_picker(id, title, false)?;
                 }
             }
             KeyCode::Char('s') => self.open_settings(),
@@ -893,22 +885,23 @@ impl App {
         Ok(())
     }
 
-    /// Sends the cards into Anki desktop when it is open with AnkiConnect,
-    /// and otherwise writes them to a file for Anki's File > Import.
+    /// Adds the new cards to Anki and syncs it with AnkiWeb, once `socratui
+    /// anki-login` has run. Otherwise writes every card to a file for Anki's
+    /// File > Import.
     fn export(&mut self) -> Result<()> {
         let cards = self.db.all_cards()?;
         if cards.is_empty() {
             self.status = "There are no flashcards to export yet.".into();
             return Ok(());
         }
-        if anki::decks(&self.anki_url).is_ok() {
-            return self.send_to_anki(Sent::default());
+        if self.anki.logged_in() {
+            return self.send_to_anki();
         }
         let path = self.data_dir.join("anki-export.txt");
         std::fs::write(&path, export::anki_text(&cards))?;
         self.status = format!(
             "Exported {} cards for Anki (File > Import): {}. To add them straight into Anki, \
-             open it with the AnkiConnect add-on.",
+             run socratui anki-login once.",
             cards.len(),
             short_path(&path)
         );
@@ -916,68 +909,51 @@ impl App {
     }
 
     /// Adds every card not yet in Anki to its topic's deck. At a topic with
-    /// no deck yet, it stops and asks for one; choosing it carries on.
-    fn send_to_anki(&mut self, mut sent: Sent) -> Result<()> {
-        let mut created = None;
+    /// no deck yet, it asks for one first; choosing it carries on.
+    fn send_to_anki(&mut self) -> Result<()> {
+        let mut batch = Vec::new();
         for card in self.db.unsent_cards()? {
-            let Some(deck) = self.db.anki_deck(card.topic_id)? else {
-                return self.open_deck_picker(card.topic_id, card.topic_title, Some(sent));
-            };
-            // Makes the deck if it is new, or was deleted in Anki since.
-            let ready = if created == Some(card.topic_id) {
-                Ok(())
-            } else {
-                anki::create_deck(&self.anki_url, &deck)
-            };
-            created = Some(card.topic_id);
-            match ready.and_then(|()| anki::add_card(&self.anki_url, &deck, &card)) {
-                Ok(added) => {
-                    self.db.mark_sent(card.id)?;
-                    if added {
-                        sent.added += 1;
-                    } else {
-                        sent.present += 1;
-                    }
-                }
-                Err(e) => {
-                    self.status = format!(
-                        "Added {} to Anki, then it refused one from \"{}\": {e}",
-                        cards(sent.added),
-                        card.topic_title
-                    );
-                    return Ok(());
-                }
+            match self.db.anki_deck(card.topic_id)? {
+                Some(deck) => batch.push((deck, card)),
+                None => return self.open_deck_picker(card.topic_id, card.topic_title, true),
             }
         }
-        self.status = match (sent.added, sent.present) {
-            (0, 0) => "Every flashcard is in Anki already.".into(),
-            (added, 0) => format!("Added {} to Anki.", cards(added)),
-            (added, present) => format!(
-                "Added {} to Anki. It had {present} more already.",
-                cards(added)
+        if batch.is_empty() {
+            self.status = "Every flashcard is in Anki already.".into();
+            return Ok(());
+        }
+        let added = match self.anki.add(&batch) {
+            Ok(added) => added,
+            Err(e) => {
+                self.status = format!("Could not add the cards to Anki: {e}");
+                return Ok(());
+            }
+        };
+        for (_, card) in &batch {
+            self.db.mark_sent(card.id)?;
+        }
+        let new = added.iter().filter(|a| **a).count();
+        self.status = match added.len() - new {
+            0 => format!("Added {} to Anki and synced with AnkiWeb.", cards(new)),
+            present => format!(
+                "Added {} to Anki and synced with AnkiWeb. It had {present} more already.",
+                cards(new)
             ),
         };
-        if sent.added > 0
-            && let Err(e) = anki::sync(&self.anki_url)
-        {
-            self.status += &format!(" It did not sync with AnkiWeb: {e}");
-        }
         Ok(())
     }
 
     /// Asks which Anki deck the topic's cards go to. `sending` is set when an
     /// export is waiting on the answer.
-    fn open_deck_picker(
-        &mut self,
-        topic_id: i64,
-        title: String,
-        sending: Option<Sent>,
-    ) -> Result<()> {
-        let decks = match anki::decks(&self.anki_url) {
+    fn open_deck_picker(&mut self, topic_id: i64, title: String, sending: bool) -> Result<()> {
+        if !self.anki.logged_in() {
+            self.status = "To choose an Anki deck, run socratui anki-login once.".into();
+            return Ok(());
+        }
+        let decks = match self.anki.decks() {
             Ok(decks) => decks,
-            Err(_) => {
-                self.status =
-                    "To choose an Anki deck, open Anki with the AnkiConnect add-on.".into();
+            Err(e) => {
+                self.status = format!("Could not read the Anki decks: {e}");
                 return Ok(());
             }
         };
@@ -1010,14 +986,12 @@ impl App {
         let last = rows.len().saturating_sub(1);
         match key.code {
             KeyCode::Esc => {
-                self.status = match picker.sending {
-                    Some(sent) => format!(
-                        "Stopped after adding {}. Cards from \"{}\" go to Anki once it has a deck.",
-                        cards(sent.added),
+                if picker.sending {
+                    self.status = format!(
+                        "Nothing was sent. Cards go to Anki once \"{}\" has a deck.",
                         picker.topic_title
-                    ),
-                    None => String::new(),
-                };
+                    );
+                }
                 self.modal = None;
             }
             KeyCode::Down => picker.selected = (picker.selected + 1).min(last),
@@ -1032,8 +1006,8 @@ impl App {
                 let (sending, title) = (picker.sending, picker.topic_title.clone());
                 self.status = format!("Cards from \"{title}\" go to the Anki deck {deck}.");
                 self.modal = None;
-                if let Some(sent) = sending {
-                    return self.send_to_anki(sent);
+                if sending {
+                    return self.send_to_anki();
                 }
             }
             _ => {
@@ -2004,25 +1978,29 @@ pub(crate) mod tests {
     #[test]
     fn e_asks_each_topic_for_a_deck_once_then_sends_its_cards() {
         let mut app = app_in("anki", None, false);
-        let (url, seen) = anki::fake_server(|request| match request["action"].as_str() {
-            Some("deckNames") => json!({"result": ["Default", "Spanish"], "error": null}),
-            _ => json!({"result": 1, "error": null}),
-        });
-        app.anki_url = url;
+        app.anki = anki::fake(&app.data_dir);
         let rust = app.db.create_topic("Rust", 4, 0).unwrap();
         let verbs = app.db.create_topic("Spanish verbs", 4, 0).unwrap();
         app.db.add_card(rust, None, "a", "b", 0).unwrap();
         app.db.add_card(rust, None, "c", "d", 0).unwrap();
         app.db.add_card(verbs, None, "ser", "to be", 0).unwrap();
+        app.db.add_card(verbs, None, "old", "x", 0).unwrap();
         app.refresh_home().unwrap();
-        let sent_to = |seen: &Vec<Value>| -> Vec<String> {
-            seen.iter()
-                .filter(|r| r["action"] == "addNote")
-                .map(|r| {
-                    r["params"]["note"]["deckName"]
-                        .as_str()
+        let log = app.anki.dir.join("log");
+        // The deck of each card sent, one list per run of the script's add.
+        let sent_to = || -> Vec<Vec<String>> {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .filter_map(|l| l.strip_prefix("add "))
+                .map(|cards| {
+                    let cards: Value = serde_json::from_str(cards).unwrap();
+                    cards
+                        .as_array()
                         .unwrap()
-                        .to_string()
+                        .iter()
+                        .map(|c| c["deck"].as_str().unwrap().to_string())
+                        .collect()
                 })
                 .collect()
         };
@@ -2045,34 +2023,29 @@ pub(crate) mod tests {
         );
         press(&mut app, KeyCode::Enter);
         assert!(app.modal.is_none());
-        assert_eq!(app.status, "Added 3 cards to Anki.");
         assert_eq!(
-            sent_to(&seen.lock().unwrap()),
-            ["Socratui::Rust", "Socratui::Rust", "Spanish"]
+            app.status,
+            "Added 3 cards to Anki and synced with AnkiWeb. It had 1 more already."
+        );
+        assert_eq!(
+            sent_to(),
+            [["Socratui::Rust", "Socratui::Rust", "Spanish", "Spanish"]]
         );
 
         // A new card goes to the remembered deck without asking.
         app.db.add_card(verbs, None, "estar", "to be", 0).unwrap();
         press(&mut app, KeyCode::Char('e'));
         assert!(app.modal.is_none());
-        assert_eq!(app.status, "Added 1 card to Anki.");
+        assert_eq!(app.status, "Added 1 card to Anki and synced with AnkiWeb.");
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(app.status, "Every flashcard is in Anki already.");
-        assert_eq!(sent_to(&seen.lock().unwrap()).len(), 4);
-        // A sync follows each export that added cards, and only those.
-        let syncs = seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r["action"] == "sync")
-            .count();
-        assert_eq!(syncs, 2);
+        assert_eq!(sent_to().len(), 2);
     }
 
     #[test]
-    fn e_writes_a_file_when_anki_is_closed() {
+    fn e_writes_a_file_until_anki_login_has_run() {
         let mut app = app_in("anki-closed", None, false);
-        app.anki_url = "http://127.0.0.1:9".into();
+        assert!(!app.anki.logged_in());
         let rust = app.db.create_topic("Rust", 4, 0).unwrap();
         app.db.add_card(rust, None, "a", "b", 0).unwrap();
         press(&mut app, KeyCode::Char('e'));
