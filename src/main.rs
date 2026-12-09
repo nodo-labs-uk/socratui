@@ -1,3 +1,4 @@
+mod anki;
 mod api;
 mod app;
 mod db;

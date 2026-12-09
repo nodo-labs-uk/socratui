@@ -5,7 +5,7 @@ use crate::db::Card;
 
 /// Escapes a card side for Anki's HTML import. ``` fences become `<pre>`, so
 /// code and diagrams keep their spacing.
-fn field(text: &str) -> String {
+pub fn field(text: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_code = false;
     for line in text.lines() {
@@ -47,23 +47,31 @@ fn tag(text: &str) -> String {
         .join("-")
 }
 
+/// The deck a topic's cards go to unless the learner picks another.
+pub fn default_deck(topic_title: &str) -> String {
+    // "::" nests decks in Anki, so a title must not contain it.
+    format!("Socratui::{}", topic_title.replace("::", " ")).replace(['\t', '\n'], " ")
+}
+
+pub fn tags(card: &Card) -> Vec<String> {
+    let mut tags = vec!["socratui".to_string(), tag(&card.topic_title)];
+    if let Some(subskill) = &card.subskill {
+        tags.push(tag(subskill));
+    }
+    tags
+}
+
 pub fn anki_text(cards: &[Card]) -> String {
     let mut out = String::from(
         "#separator:tab\n#html:true\n#notetype:Basic\n#deck column:3\n#tags column:4\n",
     );
     for card in cards {
-        // "::" nests decks in Anki, so a title must not contain it.
-        let deck = format!("Socratui::{}", card.topic_title.replace("::", " "));
-        let mut tags = vec!["socratui".to_string(), tag(&card.topic_title)];
-        if let Some(subskill) = &card.subskill {
-            tags.push(tag(subskill));
-        }
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
             field(&card.front),
             field(&card.back),
-            deck.replace(['\t', '\n'], " "),
-            tags.join(" ")
+            default_deck(&card.topic_title),
+            tags(card).join(" ")
         ));
     }
     out
@@ -78,6 +86,7 @@ mod tests {
     fn writes_one_escaped_row_per_card() {
         let card = Card {
             id: 1,
+            topic_id: 1,
             topic_title: "Rust: Lifetimes & Borrowing".into(),
             subskill: Some("Elision rules".into()),
             front: "What does Vec<T>\tmean?".into(),

@@ -1,5 +1,6 @@
 //! Application state and key handling.
 
+use crate::anki;
 use crate::api::{self, Reply, StreamEvent};
 use crate::db::{Card, Db, LevelEvent, SessionRow, Subskill, Topic};
 use crate::export;
@@ -170,6 +171,55 @@ pub enum Modal {
     Setup(Setup),
     Model(ModelPicker),
     Settings(Settings),
+    Deck(DeckPicker),
+}
+
+/// Chooses the Anki deck for a topic's cards: an existing one, or a new one.
+pub struct DeckPicker {
+    pub topic_id: i64,
+    pub topic_title: String,
+    pub input: Input,
+    /// Anki's decks.
+    pub decks: Vec<String>,
+    /// Index into `rows()`.
+    pub selected: usize,
+    /// The picker opened from an export, which carries on once a deck is
+    /// chosen. The counts are what the export has sent so far.
+    pub sending: Option<Sent>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Sent {
+    pub added: usize,
+    /// Cards Anki had already, which are not added again.
+    pub present: usize,
+}
+
+impl DeckPicker {
+    /// The new deck's name: what was typed, or the topic's default.
+    pub fn new_deck(&self) -> String {
+        match self.input.text().trim() {
+            "" => export::default_deck(&self.topic_title),
+            typed => typed.to_string(),
+        }
+    }
+
+    /// The rows: the new deck first, unless Anki has it, then matching decks.
+    pub fn rows(&self) -> Vec<(String, bool)> {
+        let new = self.new_deck();
+        let filter = self.input.text().trim().to_lowercase();
+        let matching = self
+            .decks
+            .iter()
+            .filter(|d| d.to_lowercase().contains(&filter))
+            .map(|d| (d.clone(), false));
+        let exists = self.decks.iter().any(|d| d.eq_ignore_ascii_case(&new));
+        (!exists)
+            .then_some((new, true))
+            .into_iter()
+            .chain(matching)
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,6 +353,8 @@ pub struct App {
     /// The first key of a two-key command such as `gg` or `dd`.
     pending: Option<char>,
     data_dir: PathBuf,
+    /// Where AnkiConnect listens while Anki desktop is open.
+    anki_url: String,
     models_tx: Sender<(u64, Result<Vec<String>, String>)>,
     models_rx: Receiver<(u64, Result<Vec<String>, String>)>,
     tx: Sender<(u64, StreamEvent)>,
@@ -373,6 +425,7 @@ impl App {
             plan_enabled: plan::plan_enabled(&data_dir),
             pending: None,
             data_dir,
+            anki_url: anki::URL.to_string(),
             models_tx,
             models_rx,
             tx,
@@ -442,6 +495,10 @@ impl App {
                         setup.input.insert_str(text.trim())
                     }
                     (Some(Modal::Model(picker)), _) => {
+                        picker.input.insert_str(text.trim());
+                        picker.selected = 0;
+                    }
+                    (Some(Modal::Deck(picker)), _) => {
                         picker.input.insert_str(text.trim());
                         picker.selected = 0;
                     }
@@ -722,6 +779,7 @@ impl App {
             Modal::Setup(_) => return self.setup_key(key),
             Modal::Model(_) => return self.model_key(key),
             Modal::Settings(_) => return self.settings_key(key),
+            Modal::Deck(_) => return self.deck_key(key),
             Modal::NewTopic { input, target } => match key.code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Tab => *target = if *target == 4 { 5 } else { 4 },
@@ -811,6 +869,11 @@ impl App {
                 self.screen = Screen::History;
             }
             KeyCode::Char('e') => self.export()?,
+            KeyCode::Char('a') => {
+                if let Some((id, title)) = topic {
+                    self.open_deck_picker(id, title, None)?;
+                }
+            }
             KeyCode::Char('s') => self.open_settings(),
             KeyCode::Char('m') => self.open_model_picker(),
             KeyCode::Char('d') if pending == Some('d') => {
@@ -830,19 +893,159 @@ impl App {
         Ok(())
     }
 
+    /// Sends the cards into Anki desktop when it is open with AnkiConnect,
+    /// and otherwise writes them to a file for Anki's File > Import.
     fn export(&mut self) -> Result<()> {
         let cards = self.db.all_cards()?;
         if cards.is_empty() {
             self.status = "There are no flashcards to export yet.".into();
             return Ok(());
         }
+        if anki::decks(&self.anki_url).is_ok() {
+            return self.send_to_anki(Sent::default());
+        }
         let path = self.data_dir.join("anki-export.txt");
         std::fs::write(&path, export::anki_text(&cards))?;
         self.status = format!(
-            "Exported {} cards for Anki (File > Import): {}",
+            "Exported {} cards for Anki (File > Import): {}. To add them straight into Anki, \
+             open it with the AnkiConnect add-on.",
             cards.len(),
             short_path(&path)
         );
+        Ok(())
+    }
+
+    /// Adds every card not yet in Anki to its topic's deck. At a topic with
+    /// no deck yet, it stops and asks for one; choosing it carries on.
+    fn send_to_anki(&mut self, mut sent: Sent) -> Result<()> {
+        let mut created = None;
+        for card in self.db.unsent_cards()? {
+            let Some(deck) = self.db.anki_deck(card.topic_id)? else {
+                return self.open_deck_picker(card.topic_id, card.topic_title, Some(sent));
+            };
+            // Makes the deck if it is new, or was deleted in Anki since.
+            let ready = if created == Some(card.topic_id) {
+                Ok(())
+            } else {
+                anki::create_deck(&self.anki_url, &deck)
+            };
+            created = Some(card.topic_id);
+            match ready.and_then(|()| anki::add_card(&self.anki_url, &deck, &card)) {
+                Ok(added) => {
+                    self.db.mark_sent(card.id)?;
+                    if added {
+                        sent.added += 1;
+                    } else {
+                        sent.present += 1;
+                    }
+                }
+                Err(e) => {
+                    self.status = format!(
+                        "Added {} to Anki, then it refused one from \"{}\": {e}",
+                        cards(sent.added),
+                        card.topic_title
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        self.status = match (sent.added, sent.present) {
+            (0, 0) => "Every flashcard is in Anki already.".into(),
+            (added, 0) => format!("Added {} to Anki.", cards(added)),
+            (added, present) => format!(
+                "Added {} to Anki. It had {present} more already.",
+                cards(added)
+            ),
+        };
+        Ok(())
+    }
+
+    /// Asks which Anki deck the topic's cards go to. `sending` is set when an
+    /// export is waiting on the answer.
+    fn open_deck_picker(
+        &mut self,
+        topic_id: i64,
+        title: String,
+        sending: Option<Sent>,
+    ) -> Result<()> {
+        let decks = match anki::decks(&self.anki_url) {
+            Ok(decks) => decks,
+            Err(_) => {
+                self.status =
+                    "To choose an Anki deck, open Anki with the AnkiConnect add-on.".into();
+                return Ok(());
+            }
+        };
+        let current = self.db.anki_deck(topic_id)?;
+        let mut picker = DeckPicker {
+            topic_id,
+            topic_title: title,
+            input: Input::default(),
+            decks,
+            selected: 0,
+            sending,
+        };
+        if let Some(current) = current {
+            picker.selected = picker
+                .rows()
+                .iter()
+                .position(|(d, _)| *d == current)
+                .unwrap_or(0);
+        }
+        self.modal = Some(Modal::Deck(picker));
+        Ok(())
+    }
+
+    fn deck_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::Deck(picker)) = &mut self.modal else {
+            return Ok(());
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let rows = picker.rows();
+        let last = rows.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Esc => {
+                self.status = match picker.sending {
+                    Some(sent) => format!(
+                        "Stopped after adding {}. Cards from \"{}\" go to Anki once it has a deck.",
+                        cards(sent.added),
+                        picker.topic_title
+                    ),
+                    None => String::new(),
+                };
+                self.modal = None;
+            }
+            KeyCode::Down => picker.selected = (picker.selected + 1).min(last),
+            KeyCode::Char('n') if ctrl => picker.selected = (picker.selected + 1).min(last),
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Char('p') if ctrl => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Enter => {
+                let Some((deck, _)) = rows.get(picker.selected) else {
+                    return Ok(());
+                };
+                self.db.set_anki_deck(picker.topic_id, deck)?;
+                let (sending, title) = (picker.sending, picker.topic_title.clone());
+                self.status = format!("Cards from \"{title}\" go to the Anki deck {deck}.");
+                self.modal = None;
+                if let Some(sent) = sending {
+                    return self.send_to_anki(sent);
+                }
+            }
+            _ => {
+                let before = picker.input.text();
+                edit_key(&mut picker.input, key);
+                if picker.input.text() != before {
+                    // Typing a part of a deck's name picks that deck; the new
+                    // deck row stays first, so Enter never makes one by accident.
+                    picker.selected = picker
+                        .rows()
+                        .iter()
+                        .position(|(_, new)| !new)
+                        .filter(|_| !picker.input.is_blank())
+                        .unwrap_or(0);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1451,6 +1654,11 @@ impl App {
     }
 }
 
+/// "1 card", "3 cards".
+fn cards(n: usize) -> String {
+    format!("{n} card{}", if n == 1 { "" } else { "s" })
+}
+
 fn edit_key(input: &mut Input, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1779,6 +1987,85 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.screen, Screen::Chat(_)));
         assert_eq!(app.db.topics().unwrap().len(), 1);
+    }
+
+    fn deck_picker(app: &App) -> &DeckPicker {
+        match &app.modal {
+            Some(Modal::Deck(picker)) => picker,
+            _ => panic!("the deck picker is not open"),
+        }
+    }
+
+    #[test]
+    fn e_asks_each_topic_for_a_deck_once_then_sends_its_cards() {
+        let mut app = app_in("anki", None, false);
+        let (url, seen) = anki::fake_server(|request| match request["action"].as_str() {
+            Some("deckNames") => json!({"result": ["Default", "Spanish"], "error": null}),
+            _ => json!({"result": 1, "error": null}),
+        });
+        app.anki_url = url;
+        let rust = app.db.create_topic("Rust", 4, 0).unwrap();
+        let verbs = app.db.create_topic("Spanish verbs", 4, 0).unwrap();
+        app.db.add_card(rust, None, "a", "b", 0).unwrap();
+        app.db.add_card(rust, None, "c", "d", 0).unwrap();
+        app.db.add_card(verbs, None, "ser", "to be", 0).unwrap();
+        app.refresh_home().unwrap();
+        let sent_to = |seen: &Vec<Value>| -> Vec<String> {
+            seen.iter()
+                .filter(|r| r["action"] == "addNote")
+                .map(|r| {
+                    r["params"]["note"]["deckName"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // Rust: the new deck named after the topic is offered first.
+        press(&mut app, KeyCode::Char('e'));
+        let picker = deck_picker(&app);
+        assert_eq!(picker.topic_id, rust);
+        assert_eq!(picker.rows()[0], ("Socratui::Rust".to_string(), true));
+        press(&mut app, KeyCode::Enter);
+
+        // Spanish verbs: typing part of a deck's name picks that deck.
+        assert_eq!(deck_picker(&app).topic_id, verbs);
+        for c in "span".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(
+            deck_picker(&app).rows()[deck_picker(&app).selected].0,
+            "Spanish"
+        );
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_none());
+        assert_eq!(app.status, "Added 3 cards to Anki.");
+        assert_eq!(
+            sent_to(&seen.lock().unwrap()),
+            ["Socratui::Rust", "Socratui::Rust", "Spanish"]
+        );
+
+        // A new card goes to the remembered deck without asking.
+        app.db.add_card(verbs, None, "estar", "to be", 0).unwrap();
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.modal.is_none());
+        assert_eq!(app.status, "Added 1 card to Anki.");
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.status, "Every flashcard is in Anki already.");
+        assert_eq!(sent_to(&seen.lock().unwrap()).len(), 4);
+    }
+
+    #[test]
+    fn e_writes_a_file_when_anki_is_closed() {
+        let mut app = app_in("anki-closed", None, false);
+        app.anki_url = "http://127.0.0.1:9".into();
+        let rust = app.db.create_topic("Rust", 4, 0).unwrap();
+        app.db.add_card(rust, None, "a", "b", 0).unwrap();
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.modal.is_none());
+        assert!(app.status.starts_with("Exported 1 cards"), "{}", app.status);
+        assert!(app.data_dir.join("anki-export.txt").exists());
     }
 
     #[test]

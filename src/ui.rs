@@ -124,6 +124,7 @@ fn key_hints(app: &App) -> Line<'static> {
                 ("H", "history"),
                 ("m", "model"),
                 ("e", "export to Anki"),
+                ("a", "Anki deck"),
                 ("s", "settings"),
                 ("dd", "delete"),
                 ("q", "quit"),
@@ -909,7 +910,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
     // The picker keeps one size, whatever the filter leaves in its list, and
     // settings keep one size whether the plan file row shows or not.
     let height = match modal {
-        Modal::Model(_) => PICKER_ROWS as u16 + 7,
+        Modal::Model(_) | Modal::Deck(_) => PICKER_ROWS as u16 + 7,
         Modal::Settings(_) => 10,
         _ => 8,
     };
@@ -982,6 +983,57 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 ("Esc", "close"),
             ]));
             let title = format!(" Model · {} ", picker.provider);
+            f.render_widget(
+                Paragraph::new(lines).block(
+                    Block::bordered()
+                        .title(title)
+                        .padding(ratatui::widgets::Padding::horizontal(1)),
+                ),
+                area,
+            );
+            let (_, cursor) = picker.input.layout(inner);
+            f.set_cursor_position((area.x + 4 + cursor.0 as u16, area.y + 2));
+        }
+        Modal::Deck(picker) => {
+            let rows = picker.rows();
+            let first = (picker.selected + 1).saturating_sub(PICKER_ROWS);
+            let mut lines = vec![
+                Line::styled("Pick a deck, or type to filter or to name a new one", dim()),
+                Line::from(vec![
+                    Span::styled("› ", bold().fg(ACCENT)),
+                    Span::raw(picker.input.text()),
+                ]),
+                Line::default(),
+            ];
+            for (i, (deck, new)) in rows.iter().enumerate().skip(first).take(PICKER_ROWS) {
+                let tag = if *new { "new deck" } else { "" };
+                let line = Line::from(vec![
+                    Span::raw(fit(deck, inner.saturating_sub(9))),
+                    Span::styled(format!("{tag:>9}"), dim()),
+                ]);
+                lines.push(if i == picker.selected {
+                    line.style(selected())
+                } else {
+                    line
+                });
+            }
+            while lines.len() < PICKER_ROWS + 3 {
+                lines.push(Line::default());
+            }
+            let note = match picker.sending {
+                Some(_) => "Later exports use this deck. a on the home screen changes it.",
+                None => "",
+            };
+            lines.push(Line::styled(note, dim()));
+            lines.push(hints(&[
+                ("Enter", "use"),
+                ("Ctrl+N Ctrl+P", "move"),
+                ("Esc", "cancel"),
+            ]));
+            let title = format!(
+                " Anki deck · {} ",
+                fit(&picker.topic_title, inner.saturating_sub(14)).trim_end()
+            );
             f.render_widget(
                 Paragraph::new(lines).block(
                     Block::bordered()

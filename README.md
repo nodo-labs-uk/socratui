@@ -52,7 +52,8 @@ You can say *show progress*, *harder*, *easier* or *just tell me* at any time. T
 
 - **Making cards.** The tutor saves a card when you have worked through a fact worth memorising. `Ctrl+F` asks for cards on what you have covered so far.
 - **Reviewing.** `f` on the home screen reviews every card that is due, across topics. `Space` shows the answer, and `1`-`4` grade it: *again*, *hard*, *good*, *easy*. Each button shows the next interval. A card you get wrong comes round again before the review ends.
-- **Exporting to Anki.** `e` writes every card to `anki-export.txt` in Anki's text format, with a deck per topic (`Socratui::<topic>`) and tags for the topic and subskill. In Anki, use File > Import.
+- **Adding cards to Anki.** If Anki desktop is open with the [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on, `e` adds the new cards straight into Anki. The first time a topic has cards to send, Socratui asks for its deck: a new one (`Socratui::<topic>` unless you type another name) or one you already have. Later cards from that topic go to the same deck, and `a` on the home screen changes it. Each card is sent once, with tags for the topic and subskill.
+- **Exporting to a file.** If Anki is closed, `e` writes every card to `anki-export.txt` in Anki's text format, with a deck per topic (`Socratui::<topic>`). In Anki, use File > Import.
 
 ![Reviewing due flashcards with good, again and easy, then exporting them for Anki](docs/media/cards.svg)
 
@@ -148,7 +149,8 @@ The arrows and `PgUp` `PgDn` work everywhere too.
 | `r` | review the topic's due concepts |
 | `f` | review the flashcards that are due |
 | `H` | session history |
-| `e` | export every flashcard for Anki |
+| `e` | add the new flashcards to Anki, or export them all to a file if Anki is closed |
+| `a` | choose the topic's Anki deck |
 | `s` | settings: the model, and the learning plan on or off |
 | `dd` | delete the topic, with its sessions and cards, after a confirmation |
 | `q` | quit |
@@ -235,7 +237,7 @@ Everything is in `~/.local/share/socratui/`, or in `$SOCRATUI_DATA_DIR` if set:
 
 - `socratui.db`: topics, subskills and levels, every level change, sessions and their messages, and flashcards with their review history.
 - `config.json`: the provider, its address, the key and the model, and the learning plan settings (`plan_enabled`, `plan_path`). Only you can read it.
-- `anki-export.txt`: written by `e`.
+- `anki-export.txt`: written by `e` when Anki is closed.
 - `plan.json`: the learning plan, if you have one.
 
 `SOCRATUI_MODEL` overrides the saved model name for one run.
