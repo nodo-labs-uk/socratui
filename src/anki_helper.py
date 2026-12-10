@@ -2,17 +2,18 @@
 
 Socratui runs this with a Python that has Anki's library (`pip install anki`):
 
-    python anki_helper.py DIR login   asks for the AnkiWeb login, downloads the collection
+    python anki_helper.py DIR login   reads {"email", "password"} on stdin, logs in to
+                                      AnkiWeb and downloads the collection
     python anki_helper.py DIR decks   prints the deck names as JSON
     python anki_helper.py DIR add     reads cards as JSON on stdin, adds them, syncs
 
 DIR holds the collection and the login key. Errors go to stderr, with exit code 1.
 """
 
-import getpass
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from anki.collection import Collection
@@ -28,14 +29,18 @@ def load_auth(folder: Path) -> SyncAuth:
     try:
         saved = json.loads((folder / "auth.json").read_text())
     except FileNotFoundError:
-        raise Failure("not logged in to AnkiWeb; run socratui anki-login") from None
+        raise Failure("not connected to AnkiWeb; connect it in Socratui's settings (s)") from None
     return SyncAuth(hkey=saved["hkey"], endpoint=saved.get("endpoint") or None)
 
 
-def save_auth(folder: Path, auth: SyncAuth) -> None:
+def save_auth(folder: Path, auth: SyncAuth, email: str | None = None) -> None:
     path = folder / "auth.json"
-    path.write_text(json.dumps({"hkey": auth.hkey, "endpoint": auth.endpoint}))
+    if email is None:
+        email = json.loads(path.read_text()).get("email")
+    # Created readable by the owner only, before the key is written.
+    path.touch(mode=0o600)
     os.chmod(path, 0o600)
+    path.write_text(json.dumps({"hkey": auth.hkey, "endpoint": auth.endpoint, "email": email}))
 
 
 def sync(col: Collection, folder: Path, auth: SyncAuth) -> None:
@@ -51,12 +56,23 @@ def sync(col: Collection, folder: Path, auth: SyncAuth) -> None:
 
 
 def login(folder: Path) -> None:
+    """Logs in, then replaces Socratui's copy of the collection with AnkiWeb's.
+    A failed login leaves the old copy and key as they were."""
+    given = json.load(sys.stdin)
+    email = given["email"].strip()
     folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        probe = Collection(str(Path(scratch) / "login.anki2"))
+        try:
+            auth = probe.sync_login(email, given["password"], endpoint=None)
+        except Exception as error:
+            raise Failure(f"AnkiWeb did not accept the login: {error}") from None
+        finally:
+            probe.close()
+    for old in folder.glob("collection.anki2*"):
+        old.unlink()
     col = Collection(str(folder / "collection.anki2"))
     try:
-        username = input("AnkiWeb email: ").strip()
-        password = getpass.getpass("AnkiWeb password: ")
-        auth = col.sync_login(username, password, endpoint=None)
         out = col.sync_collection(auth, sync_media=False)
         if out.new_endpoint:
             auth.endpoint = out.new_endpoint
@@ -65,8 +81,8 @@ def login(folder: Path) -> None:
             col.close_for_full_sync()
             col.full_upload_or_download(auth=auth, server_usn=None, upload=False)
             col.reopen(after_full_sync=True)
-        save_auth(folder, auth)
-        print(f"Logged in. The collection has {col.note_count()} notes.")
+        save_auth(folder, auth, email)
+        print(json.dumps({"notes": col.note_count()}))
     finally:
         col.close()
 

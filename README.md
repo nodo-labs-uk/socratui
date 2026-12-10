@@ -52,12 +52,10 @@ You can say *show progress*, *harder*, *easier* or *just tell me* at any time. T
 
 - **Making cards.** The tutor saves a card when you have worked through a fact worth memorising. `Ctrl+F` asks for cards on what you have covered so far.
 - **Reviewing.** `f` on the home screen reviews every card that is due, across topics. `Space` shows the answer, and `1`-`4` grade it: *again*, *hard*, *good*, *easy*. Each button shows the next interval. A card you get wrong comes round again before the review ends.
-- **Adding cards to Anki.** With an AnkiWeb account, `e` adds the new cards to your Anki collection and syncs it, so they reach Anki on your other devices. The Anki app does not need to be open, or even installed, where Socratui runs. Set it up once:
-  1. Install Anki's Python library: `pip install anki`. If it is in a virtual environment, set `anki_python` in `config.json` to that environment's `python`.
-  2. Run `socratui anki-login`. It asks for your AnkiWeb email and password, keeps only the login key, and downloads your collection into Socratui's data folder.
+- **Adding cards to Anki.** With an AnkiWeb account, `e` adds the new cards to your Anki collection and syncs it, so they reach Anki on your other devices. The Anki app does not need to be open, or even installed, where Socratui runs. Socratui offers to connect AnkiWeb the first time it opens, and the AnkiWeb row in settings (`s`) connects it later. It asks for your AnkiWeb email and password, keeps only the login key, and downloads your collection into Socratui's data folder. The first time, it also installs Anki's Python library into its own environment (with `uv` if you have it), which takes a minute. To use a Python that already has the library, set `anki_python` in `config.json`.
 
   The first time a topic has cards to send, Socratui asks for its deck: a new one (`Socratui::<topic>` unless you type another name) or one you already have. Later cards from that topic go to the same deck, and `a` on the home screen changes it. Each card is sent once, with tags for the topic and subskill. If AnkiWeb ever asks for a full sync, Socratui stops and says so; sync once in the Anki app to choose which side to keep.
-- **Exporting to a file.** Until `socratui anki-login` has run, `e` writes every card to `anki-export.txt` in Anki's text format, with a deck per topic (`Socratui::<topic>`). In Anki, use File > Import.
+- **Exporting to a file.** Until AnkiWeb is connected, `e` writes every card to `anki-export.txt` in Anki's text format, with a deck per topic (`Socratui::<topic>`). In Anki, use File > Import.
 
 ![Reviewing due flashcards with good, again and easy, then exporting them for Anki](docs/media/cards.svg)
 
@@ -153,9 +151,9 @@ The arrows and `PgUp` `PgDn` work everywhere too.
 | `r` | review the topic's due concepts |
 | `f` | review the flashcards that are due |
 | `H` | session history |
-| `e` | add the new flashcards to Anki, or export them all to a file before `socratui anki-login` |
+| `e` | add the new flashcards to Anki, or export them all to a file until AnkiWeb is connected |
 | `a` | choose the topic's Anki deck |
-| `s` | settings: the model, and the learning plan on or off |
+| `s` | settings: the model, AnkiWeb, and the learning plan on or off |
 | `dd` | delete the topic, with its sessions and cards, after a confirmation |
 | `q` | quit |
 
@@ -241,7 +239,8 @@ Everything is in `~/.local/share/socratui/`, or in `$SOCRATUI_DATA_DIR` if set:
 
 - `socratui.db`: topics, subskills and levels, every level change, sessions and their messages, and flashcards with their review history.
 - `config.json`: the provider, its address, the key and the model, and the learning plan settings (`plan_enabled`, `plan_path`). Only you can read it.
-- `anki-export.txt`: written by `e` until `socratui anki-login` has run.
+- `anki-export.txt`: written by `e` until AnkiWeb is connected.
+- `anki-python/`: the Python environment with Anki's library.
 - `anki/`: the Anki collection, the AnkiWeb login key and the script that uses Anki's library.
 - `plan.json`: the learning plan, if you have one.
 

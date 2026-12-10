@@ -2,7 +2,7 @@
 //! transcript scroll position.
 
 use crate::app::{
-    self, App, CardReview, Chat, Item, Modal, Screen, SettingsRow, SetupStep, TopicRow,
+    self, AnkiStep, App, CardReview, Chat, Item, Modal, Screen, SettingsRow, SetupStep, TopicRow,
 };
 use crate::db::Subskill;
 use crate::provider::Kind;
@@ -911,7 +911,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
     // settings keep one size whether the plan file row shows or not.
     let height = match modal {
         Modal::Model(_) | Modal::Deck(_) => PICKER_ROWS as u16 + 7,
-        Modal::Settings(_) => 10,
+        Modal::Settings(_) | Modal::AnkiWeb(_) => 11,
         _ => 8,
     };
     // The provider buttons need 76 columns once there are five of them.
@@ -1179,6 +1179,82 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             f.render_widget(Paragraph::new(lines).block(block), area);
             f.set_cursor_position((area.x + 2 + column as u16, area.y + 2));
         }
+        Modal::AnkiWeb(login) => {
+            let intro = if login.first_open {
+                "Connect AnkiWeb, and e sends your flashcards to Anki."
+            } else {
+                "Your Anki collection syncs through this account."
+            };
+            let (label, shown, column) = match login.step {
+                AnkiStep::Email => {
+                    let (rows, cursor) = login.input.layout(inner);
+                    ("AnkiWeb email", rows[cursor.1].clone(), cursor.0)
+                }
+                // Never show the password, and keep a long one on one line.
+                AnkiStep::Password => {
+                    let dots = login
+                        .input
+                        .text()
+                        .chars()
+                        .count()
+                        .min(inner.saturating_sub(1));
+                    ("AnkiWeb password", "•".repeat(dots), dots)
+                }
+                AnkiStep::Working => ("Connecting", login.email.clone(), 0),
+            };
+            let note = match (&login.error, login.step) {
+                (Some(error), _) => error.clone(),
+                (None, AnkiStep::Email) if login.first_open => {
+                    "Esc skips this. Settings (s) has it later.".into()
+                }
+                (None, AnkiStep::Email) => {
+                    "The account you use in Anki on your other devices.".into()
+                }
+                (None, AnkiStep::Password) => {
+                    "Sent only to AnkiWeb. Socratui keeps a login key, not the password.".into()
+                }
+                (None, AnkiStep::Working) => "Logging in and downloading your collection. The \
+                    first time also installs Anki's library, about a minute."
+                    .into(),
+            };
+            let note_style = if login.error.is_some() {
+                Style::new().fg(Color::Red)
+            } else {
+                dim()
+            };
+            let mut note: Vec<Line> = wrap(&note, inner)
+                .into_iter()
+                .take(2)
+                .map(|l| Line::styled(l, note_style))
+                .collect();
+            note.resize(2, Line::default());
+            let keys = match login.step {
+                AnkiStep::Email if login.first_open => hints(&[("Enter", "next"), ("Esc", "skip")]),
+                AnkiStep::Email => hints(&[("Enter", "next"), ("Esc", "close")]),
+                AnkiStep::Password => hints(&[("Enter", "connect"), ("Esc", "back")]),
+                AnkiStep::Working => hints(&[("Esc", "close")]),
+            };
+            let mut lines = vec![
+                Line::styled(intro, dim()),
+                Line::default(),
+                Line::styled(label, bold()),
+                Line::from(shown),
+                Line::default(),
+            ];
+            lines.extend(note);
+            lines.extend([Line::default(), keys]);
+            f.render_widget(
+                Paragraph::new(lines).block(
+                    Block::bordered()
+                        .title(" AnkiWeb ")
+                        .padding(ratatui::widgets::Padding::horizontal(1)),
+                ),
+                area,
+            );
+            if login.step != AnkiStep::Working {
+                f.set_cursor_position((area.x + 2 + column as u16, area.y + 4));
+            }
+        }
         Modal::Settings(settings) => {
             const LABEL: usize = 15;
             let value_width = inner.saturating_sub(2 + LABEL);
@@ -1204,6 +1280,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
                 };
                 Span::styled(format!(" {label} "), style)
             };
+            let ankiweb = match &settings.ankiweb {
+                Some(email) => vec![Span::raw(email.clone())],
+                None => vec![Span::styled("not connected", dim())],
+            };
             let plan = vec![
                 button("Off", !app.plan_enabled),
                 Span::raw(" "),
@@ -1221,6 +1301,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             let note = match (settings.row, &settings.editing) {
                 (_, Some(_)) => "Leave empty to use the default file.",
                 (SettingsRow::Model, _) => "Enter changes the provider, key or model.",
+                (SettingsRow::AnkiWeb, _) => "e on Home adds your flashcards to Anki through it.",
                 (SettingsRow::Plan, _) => "Ranks the skills in a plan file. p on Home opens it.",
                 (SettingsRow::PlanFile, _) => "The format is in docs/plan-format.md.",
             };
@@ -1236,6 +1317,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
             let lines = vec![
                 Line::default(),
                 row(SettingsRow::Model, "Model", vec![Span::raw(model)]),
+                row(SettingsRow::AnkiWeb, "AnkiWeb", ankiweb),
                 row(SettingsRow::Plan, "Learning plan", plan),
                 // The row stays reserved while the plan is off, so nothing moves.
                 if app.plan_enabled {
@@ -1444,8 +1526,13 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Plan file"), "{text}");
+        assert!(
+            text.contains("AnkiWeb") && text.contains("not connected"),
+            "{text}"
+        );
         // The off/on hint shows only on the Learning plan row.
         assert!(!text.contains("off/on"), "{text}");
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('l'));
         let on = screen(&mut app, 60);

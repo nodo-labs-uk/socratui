@@ -172,6 +172,30 @@ pub enum Modal {
     Model(ModelPicker),
     Settings(Settings),
     Deck(DeckPicker),
+    AnkiWeb(AnkiLogin),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AnkiStep {
+    Email,
+    Password,
+    /// Logging in, and installing Anki's library first if it is missing.
+    Working,
+}
+
+/// Logs in to AnkiWeb, so `e` can add cards to the Anki collection.
+pub struct AnkiLogin {
+    pub step: AnkiStep,
+    pub input: Input,
+    pub email: String,
+    /// Why the last try failed.
+    pub error: Option<String>,
+    /// Shown once on first open, with a line on what AnkiWeb is for.
+    pub first_open: bool,
+    /// Opened from settings, so closing it goes back there.
+    from_settings: bool,
+    /// Tells this login's result from an older one's.
+    id: u64,
 }
 
 /// Chooses the Anki deck for a topic's cards: an existing one, or a new one.
@@ -217,6 +241,7 @@ impl DeckPicker {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SettingsRow {
     Model,
+    AnkiWeb,
     Plan,
     PlanFile,
 }
@@ -228,6 +253,8 @@ pub struct Settings {
     pub editing: Option<Input>,
     /// The plan file in use, with the home folder as `~`.
     pub plan_file: String,
+    /// The AnkiWeb account, once connected.
+    pub ankiweb: Option<String>,
 }
 
 /// Picks the model from the provider's list, filtered by what is typed.
@@ -347,6 +374,8 @@ pub struct App {
     data_dir: PathBuf,
     /// Socratui's copy of the Anki collection, synced with AnkiWeb.
     anki: anki::Anki,
+    anki_tx: Sender<(u64, Result<u64, String>)>,
+    anki_rx: Receiver<(u64, Result<u64, String>)>,
     models_tx: Sender<(u64, Result<Vec<String>, String>)>,
     models_rx: Receiver<(u64, Result<Vec<String>, String>)>,
     tx: Sender<(u64, StreamEvent)>,
@@ -403,6 +432,7 @@ impl App {
     pub fn new(db: Db, provider: Option<Provider>, data_dir: PathBuf) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (models_tx, models_rx) = mpsc::channel();
+        let (anki_tx, anki_rx) = mpsc::channel();
         let mut app = Self {
             db,
             provider,
@@ -417,6 +447,8 @@ impl App {
             plan_enabled: plan::plan_enabled(&data_dir),
             pending: None,
             anki: anki::Anki::new(&data_dir),
+            anki_tx,
+            anki_rx,
             data_dir,
             models_tx,
             models_rx,
@@ -427,8 +459,116 @@ impl App {
         app.refresh_home()?;
         if app.provider.is_none() {
             app.open_setup(false);
+        } else {
+            app.offer_ankiweb();
         }
         Ok(app)
+    }
+
+    // ---- AnkiWeb ----
+
+    /// Offers the AnkiWeb login once, on the first open with a model set up.
+    fn offer_ankiweb(&mut self) {
+        if self.anki.logged_in() || anki::Anki::offered(&self.data_dir) {
+            return;
+        }
+        // If the flag cannot be saved, the offer comes again next time.
+        let _ = anki::Anki::set_offered(&self.data_dir);
+        self.open_ankiweb(false);
+        if let Some(Modal::AnkiWeb(login)) = &mut self.modal {
+            login.first_open = true;
+        }
+    }
+
+    fn open_ankiweb(&mut self, from_settings: bool) {
+        self.next_turn += 1;
+        self.modal = Some(Modal::AnkiWeb(AnkiLogin {
+            step: AnkiStep::Email,
+            input: Input::default(),
+            email: String::new(),
+            error: None,
+            first_open: false,
+            from_settings,
+            id: self.next_turn,
+        }));
+        if let (Some(Modal::AnkiWeb(login)), Some(email)) = (&mut self.modal, self.anki.email()) {
+            login.input.insert_str(&email);
+        }
+    }
+
+    fn close_ankiweb(&mut self, from_settings: bool) {
+        self.modal = None;
+        if from_settings {
+            self.open_settings();
+            if let Some(Modal::Settings(settings)) = &mut self.modal {
+                settings.row = SettingsRow::AnkiWeb;
+            }
+        }
+    }
+
+    fn ankiweb_key(&mut self, key: KeyEvent) -> Result<()> {
+        let Some(Modal::AnkiWeb(login)) = &mut self.modal else {
+            return Ok(());
+        };
+        let text = login.input.text().trim().to_string();
+        match (login.step, key.code) {
+            (AnkiStep::Email | AnkiStep::Working, KeyCode::Esc) => {
+                let back = login.from_settings;
+                self.close_ankiweb(back);
+            }
+            (AnkiStep::Working, _) => {}
+            (AnkiStep::Email, KeyCode::Enter) if text.contains('@') => {
+                login.email = text;
+                login.input.clear();
+                login.step = AnkiStep::Password;
+            }
+            (AnkiStep::Password, KeyCode::Esc) => {
+                login.input.clear();
+                login.input.insert_str(&login.email);
+                login.step = AnkiStep::Email;
+            }
+            (AnkiStep::Password, KeyCode::Enter) if !login.input.text().is_empty() => {
+                let password = login.input.text();
+                login.input.clear();
+                login.error = None;
+                login.step = AnkiStep::Working;
+                let (anki, email, id, tx) = (
+                    self.anki.clone(),
+                    login.email.clone(),
+                    login.id,
+                    self.anki_tx.clone(),
+                );
+                std::thread::spawn(move || {
+                    let _ = tx.send((id, anki.login(&email, &password)));
+                });
+            }
+            _ => edit_key(&mut login.input, key),
+        }
+        Ok(())
+    }
+
+    /// Takes the result of a login started in the AnkiWeb window.
+    fn on_ankiweb_login(&mut self, id: u64, result: Result<u64, String>) {
+        let Some(Modal::AnkiWeb(login)) = &mut self.modal else {
+            return;
+        };
+        if login.id != id {
+            return;
+        }
+        match result {
+            Ok(notes) => {
+                self.status = format!(
+                    "Connected to AnkiWeb as {}. Your collection has {notes} notes; e adds your flashcards.",
+                    login.email
+                );
+                let back = login.from_settings;
+                self.close_ankiweb(back);
+            }
+            Err(e) => {
+                login.error = Some(e);
+                login.step = AnkiStep::Password;
+            }
+        }
     }
 
     fn refresh_home(&mut self) -> Result<()> {
@@ -493,6 +633,9 @@ impl App {
                     (Some(Modal::Deck(picker)), _) => {
                         picker.input.insert_str(text.trim());
                         picker.selected = 0;
+                    }
+                    (Some(Modal::AnkiWeb(login)), _) if login.step != AnkiStep::Working => {
+                        login.input.insert_str(text.trim())
                     }
                     (
                         Some(Modal::Settings(Settings {
@@ -617,6 +760,8 @@ impl App {
         self.modal = None;
         if from_settings {
             self.open_settings();
+        } else if self.provider.is_some() {
+            self.offer_ankiweb();
         }
     }
 
@@ -627,6 +772,10 @@ impl App {
             row: SettingsRow::Model,
             editing: None,
             plan_file: short_path(&plan::plan_path(&self.data_dir)),
+            ankiweb: self
+                .anki
+                .logged_in()
+                .then(|| self.anki.email().unwrap_or_else(|| "connected".into())),
         }));
     }
 
@@ -666,9 +815,9 @@ impl App {
         use SettingsRow::*;
         // The plan file row exists only while the plan is on.
         let rows: &[SettingsRow] = if self.plan_enabled {
-            &[Model, Plan, PlanFile]
+            &[Model, AnkiWeb, Plan, PlanFile]
         } else {
-            &[Model, Plan]
+            &[Model, AnkiWeb, Plan]
         };
         let i = rows.iter().position(|r| *r == settings.row).unwrap_or(0);
         match (settings.row, key.code) {
@@ -681,6 +830,7 @@ impl App {
             (Plan, KeyCode::Right | KeyCode::Char('l')) => self.set_plan_enabled(true),
             (Plan, KeyCode::Enter) => self.set_plan_enabled(!self.plan_enabled),
             (Model, KeyCode::Enter) => self.open_setup(true),
+            (AnkiWeb, KeyCode::Enter) => self.open_ankiweb(true),
             (PlanFile, KeyCode::Enter) => {
                 let mut input = Input::default();
                 input.insert_str(&plan::configured_plan_path(&self.data_dir).unwrap_or_default());
@@ -772,6 +922,7 @@ impl App {
             Modal::Model(_) => return self.model_key(key),
             Modal::Settings(_) => return self.settings_key(key),
             Modal::Deck(_) => return self.deck_key(key),
+            Modal::AnkiWeb(_) => return self.ankiweb_key(key),
             Modal::NewTopic { input, target } => match key.code {
                 KeyCode::Esc => self.modal = None,
                 KeyCode::Tab => *target = if *target == 4 { 5 } else { 4 },
@@ -885,9 +1036,8 @@ impl App {
         Ok(())
     }
 
-    /// Adds the new cards to Anki and syncs it with AnkiWeb, once `socratui
-    /// anki-login` has run. Otherwise writes every card to a file for Anki's
-    /// File > Import.
+    /// Adds the new cards to Anki and syncs it with AnkiWeb, once AnkiWeb is
+    /// connected. Otherwise writes every card to a file for Anki's File > Import.
     fn export(&mut self) -> Result<()> {
         let cards = self.db.all_cards()?;
         if cards.is_empty() {
@@ -901,7 +1051,7 @@ impl App {
         std::fs::write(&path, export::anki_text(&cards))?;
         self.status = format!(
             "Exported {} cards for Anki (File > Import): {}. To add them straight into Anki, \
-             run socratui anki-login once.",
+             connect AnkiWeb in settings (s).",
             cards.len(),
             short_path(&path)
         );
@@ -947,7 +1097,7 @@ impl App {
     /// export is waiting on the answer.
     fn open_deck_picker(&mut self, topic_id: i64, title: String, sending: bool) -> Result<()> {
         if !self.anki.logged_in() {
-            self.status = "To choose an Anki deck, run socratui anki-login once.".into();
+            self.status = "To choose an Anki deck, connect AnkiWeb in settings (s).".into();
             return Ok(());
         }
         let decks = match self.anki.decks() {
@@ -1553,6 +1703,9 @@ impl App {
                 picker.loaded(result);
             }
         }
+        while let Ok((id, result)) = self.anki_rx.try_recv() {
+            self.on_ankiweb_login(id, result);
+        }
         while let Ok((turn_id, event)) = self.rx.try_recv() {
             let Screen::Chat(chat) = &mut self.screen else {
                 continue;
@@ -1692,6 +1845,8 @@ pub(crate) mod tests {
             model: "test".into(),
         };
         provider.save(&dir.join(CONFIG_FILE)).unwrap();
+        // The tests that want the first-open AnkiWeb offer clear this.
+        anki::Anki::set_offered(&dir).unwrap();
         if plan_enabled {
             plan::save_plan_enabled(&dir, true).unwrap();
         }
@@ -1735,6 +1890,8 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('s'));
         assert_eq!(settings(&app).row, SettingsRow::Model);
         press(&mut app, KeyCode::Char('j'));
+        assert_eq!(settings(&app).row, SettingsRow::AnkiWeb);
+        press(&mut app, KeyCode::Char('j'));
         assert_eq!(settings(&app).row, SettingsRow::Plan);
         press(&mut app, KeyCode::Char('l'));
         let v = config(&app);
@@ -1753,6 +1910,7 @@ pub(crate) mod tests {
     fn settings_toggle_off_hides_plan_again() {
         let mut app = app_with_plan("toggle-off", Some(ONE_SKILL));
         press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Left);
         assert_eq!(config(&app)["plan_enabled"], false);
@@ -1783,6 +1941,7 @@ pub(crate) mod tests {
     fn plan_file_edit_saves_path() {
         let mut app = app_with_plan("plan-file", None);
         press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('j'));
         assert!(settings(&app).plan_file.ends_with("plan.json"));
@@ -1824,6 +1983,7 @@ pub(crate) mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
         press(&mut app, KeyCode::Char('s'));
         press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('l'));
         assert!(!app.quit);
         assert!(!app.plan_enabled);
@@ -1842,6 +2002,7 @@ pub(crate) mod tests {
         let path = app.data_dir.join(CONFIG_FILE);
         std::fs::write(&path, "{ broken").unwrap();
         press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char('h'));
         assert!(
@@ -1978,7 +2139,7 @@ pub(crate) mod tests {
     #[test]
     fn e_asks_each_topic_for_a_deck_once_then_sends_its_cards() {
         let mut app = app_in("anki", None, false);
-        app.anki = anki::fake(&app.data_dir);
+        app.anki = anki::fake(&app.data_dir, true);
         let rust = app.db.create_topic("Rust", 4, 0).unwrap();
         let verbs = app.db.create_topic("Spanish verbs", 4, 0).unwrap();
         app.db.add_card(rust, None, "a", "b", 0).unwrap();
@@ -2043,7 +2204,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn e_writes_a_file_until_anki_login_has_run() {
+    fn e_writes_a_file_until_ankiweb_is_connected() {
         let mut app = app_in("anki-closed", None, false);
         assert!(!app.anki.logged_in());
         let rust = app.db.create_topic("Rust", 4, 0).unwrap();
@@ -2052,6 +2213,102 @@ pub(crate) mod tests {
         assert!(app.modal.is_none());
         assert!(app.status.starts_with("Exported 1 cards"), "{}", app.status);
         assert!(app.data_dir.join("anki-export.txt").exists());
+    }
+
+    fn ankiweb(app: &App) -> &AnkiLogin {
+        match &app.modal {
+            Some(Modal::AnkiWeb(login)) => login,
+            _ => panic!("the AnkiWeb window is not open"),
+        }
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    /// Polls until the login started in the AnkiWeb window has an answer.
+    fn wait_for_login(app: &mut App) {
+        for _ in 0..200 {
+            app.poll_stream().unwrap();
+            if !matches!(&app.modal, Some(Modal::AnkiWeb(l)) if l.step == AnkiStep::Working) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the login never answered");
+    }
+
+    #[test]
+    fn offers_ankiweb_once_on_first_open() {
+        let app = app_in("anki-offer", None, false);
+        let config = app.data_dir.join(CONFIG_FILE);
+        let mut v = config_value(&config);
+        v["anki_offered"] = false.into();
+        crate::provider::write_config(&config, &v).unwrap();
+        let dir = app.data_dir.clone();
+        let provider = app.provider.clone();
+
+        let mut app = App::new(Db::in_memory().unwrap(), provider.clone(), dir.clone()).unwrap();
+        assert!(ankiweb(&app).first_open);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+        let app = App::new(Db::in_memory().unwrap(), provider, dir).unwrap();
+        assert!(app.modal.is_none());
+    }
+
+    fn config_value(path: &std::path::Path) -> Value {
+        crate::provider::read_config(path).unwrap()
+    }
+
+    #[test]
+    fn settings_connects_ankiweb_and_shows_the_account() {
+        let mut app = app_in("anki-settings", None, false);
+        app.anki = anki::fake(&app.data_dir, false);
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(settings(&app).row, SettingsRow::AnkiWeb);
+        assert_eq!(settings(&app).ankiweb, None);
+        press(&mut app, KeyCode::Enter);
+        assert!(!ankiweb(&app).first_open);
+
+        // Enter needs an email address.
+        type_text(&mut app, "me");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(ankiweb(&app).step, AnkiStep::Email);
+        type_text(&mut app, "@example.org");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(ankiweb(&app).step, AnkiStep::Password);
+
+        // A turned-down password says why and asks again.
+        type_text(&mut app, "wrong");
+        press(&mut app, KeyCode::Enter);
+        wait_for_login(&mut app);
+        assert_eq!(ankiweb(&app).step, AnkiStep::Password);
+        assert!(
+            ankiweb(&app)
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("wrong password")
+        );
+
+        type_text(&mut app, "right");
+        press(&mut app, KeyCode::Enter);
+        wait_for_login(&mut app);
+        assert!(
+            app.status
+                .starts_with("Connected to AnkiWeb as me@example.org"),
+            "{}",
+            app.status
+        );
+        assert_eq!(settings(&app).row, SettingsRow::AnkiWeb);
+        assert_eq!(settings(&app).ankiweb.as_deref(), Some("me@example.org"));
+
+        // Opening it again starts from the saved account.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(ankiweb(&app).input.text(), "me@example.org");
     }
 
     #[test]
