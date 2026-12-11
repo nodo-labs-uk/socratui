@@ -83,6 +83,13 @@ CREATE TABLE IF NOT EXISTS followed_tracks(
     track_id TEXT PRIMARY KEY,
     followed_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS anki_decks(
+    topic_id INTEGER PRIMARY KEY REFERENCES topics(id) ON DELETE CASCADE,
+    deck TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS anki_sent(
+    card_id INTEGER PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE
+);
 ";
 
 #[derive(Clone, Debug)]
@@ -112,6 +119,7 @@ impl Subskill {
 #[derive(Clone, Debug)]
 pub struct Card {
     pub id: i64,
+    pub topic_id: i64,
     pub topic_title: String,
     pub subskill: Option<String>,
     pub front: String,
@@ -372,7 +380,7 @@ impl Db {
 
     fn query_cards(&self, filter: &str, args: &[i64]) -> Result<Vec<Card>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT c.id, t.title, s.name, c.front, c.back, c.interval_days, c.ease, c.reps
+            "SELECT c.id, t.id, t.title, s.name, c.front, c.back, c.interval_days, c.ease, c.reps
              FROM cards c JOIN topics t ON t.id = c.topic_id
              LEFT JOIN subskills s ON s.id = c.subskill_id
              {filter}"
@@ -380,18 +388,56 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
             Ok(Card {
                 id: r.get(0)?,
-                topic_title: r.get(1)?,
-                subskill: r.get(2)?,
-                front: r.get(3)?,
-                back: r.get(4)?,
+                topic_id: r.get(1)?,
+                topic_title: r.get(2)?,
+                subskill: r.get(3)?,
+                front: r.get(4)?,
+                back: r.get(5)?,
                 sched: Sched {
-                    interval_days: r.get(5)?,
-                    ease: r.get(6)?,
-                    reps: r.get(7)?,
+                    interval_days: r.get(6)?,
+                    ease: r.get(7)?,
+                    reps: r.get(8)?,
                 },
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Cards not yet sent to Anki desktop, a topic at a time.
+    pub fn unsent_cards(&self) -> Result<Vec<Card>> {
+        self.query_cards(
+            "WHERE c.id NOT IN (SELECT card_id FROM anki_sent) ORDER BY t.title, t.id, c.id",
+            &[],
+        )
+    }
+
+    pub fn mark_sent(&self, card_id: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO anki_sent(card_id) VALUES (?1)",
+            [card_id],
+        )?;
+        Ok(())
+    }
+
+    /// The Anki deck the topic's cards go to, once the learner has picked one.
+    pub fn anki_deck(&self, topic_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT deck FROM anki_decks WHERE topic_id = ?1",
+                [topic_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_anki_deck(&self, topic_id: i64, deck: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO anki_decks(topic_id, deck) VALUES (?1, ?2)
+             ON CONFLICT(topic_id) DO UPDATE SET deck = excluded.deck",
+            params![topic_id, deck],
+        )?;
+        Ok(())
     }
 
     pub fn due_cards(&self, now: i64) -> Result<Vec<Card>> {
@@ -645,6 +691,24 @@ mod tests {
         assert!(db.due_cards(2000 + DAY - 1).unwrap().is_empty());
         assert_eq!(db.due_cards(2000 + DAY).unwrap().len(), 1);
         assert_eq!(db.all_cards().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remembers_the_anki_deck_and_sent_cards() {
+        let (db, t) = setup();
+        db.add_card(t, None, "a", "b", 1000).unwrap();
+        db.add_card(t, None, "c", "d", 1000).unwrap();
+        assert_eq!(db.anki_deck(t).unwrap(), None);
+        db.set_anki_deck(t, "Rust").unwrap();
+        db.set_anki_deck(t, "Rust::Lifetimes").unwrap();
+        assert_eq!(db.anki_deck(t).unwrap().as_deref(), Some("Rust::Lifetimes"));
+        let first = db.unsent_cards().unwrap().remove(0);
+        assert_eq!(first.topic_id, t);
+        db.mark_sent(first.id).unwrap();
+        db.mark_sent(first.id).unwrap();
+        let rest = db.unsent_cards().unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].front, "c");
     }
 
     #[test]
