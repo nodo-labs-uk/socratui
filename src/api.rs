@@ -9,12 +9,14 @@ use std::time::Duration;
 
 const MAX_TOKENS: u32 = 8192;
 const MAX_ATTEMPTS: u32 = 3;
+const USER_AGENT: &str = concat!("socratui/", env!("CARGO_PKG_VERSION"));
 
 pub struct Request {
     pub provider: Provider,
     pub system: String,
     pub tools: Value,
     pub messages: Vec<Value>,
+    pub session_id: i64,
 }
 
 #[derive(Debug)]
@@ -67,6 +69,12 @@ fn run(req: &Request, mut on_delta: impl FnMut(String)) -> Result<Reply, String>
         if provider.kind == Kind::OpenRouter {
             headers.push(("x-title", "Socratui".to_string()));
         }
+        if provider.kind == Kind::OpenCodeGo {
+            headers.push((
+                "x-opencode-session",
+                format!("socratui-{}", req.session_id),
+            ));
+        }
         if !provider.key.is_empty() {
             headers.push(("authorization", format!("Bearer {}", provider.key)));
         }
@@ -97,6 +105,7 @@ fn post(
     body: &Value,
 ) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
+        .user_agent(USER_AGENT)
         .timeout_connect(Duration::from_secs(15))
         // A local model can take minutes to read a long prompt before it answers.
         .timeout_read(Duration::from_secs(600))
@@ -149,19 +158,25 @@ fn events(response: ureq::Response) -> impl Iterator<Item = Result<Value, String
 pub fn list_models(provider: &Provider) -> Result<Vec<String>, String> {
     let base = provider.base_url.trim_end_matches('/');
     let agent = ureq::AgentBuilder::new()
+        .user_agent(USER_AGENT)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(20))
         .build();
+    let models_url = match provider.kind {
+        Kind::Anthropic => format!("{base}/models?limit=100"),
+        Kind::OpenCodeGo => "https://opencode.ai/inference/go/v1/models".to_string(),
+        _ => format!("{base}/models"),
+    };
     let request = if provider.kind == Kind::Anthropic {
         agent
-            .get(&format!("{base}/models?limit=100"))
+            .get(&models_url)
             .set("x-api-key", &provider.key)
             .set("anthropic-version", "2023-06-01")
     } else if provider.key.is_empty() {
-        agent.get(&format!("{base}/models"))
+        agent.get(&models_url)
     } else {
         agent
-            .get(&format!("{base}/models"))
+            .get(&models_url)
             .set("authorization", &format!("Bearer {}", provider.key))
     };
     let body: Value = match request.call() {
@@ -212,6 +227,9 @@ fn chat_models(kind: Kind, body: &Value) -> Vec<String> {
             Kind::OpenRouter if marks_params => m["supported_parameters"]
                 .as_array()
                 .is_some_and(|p| p.iter().any(|p| p == "tools")),
+            Kind::OpenCodeGo => {
+                m["type"] == "chat" && m["capabilities"]["tools"]["supported"] == true
+            }
             _ => true,
         })
         .filter_map(|m| m["id"].as_str().map(str::to_string))
@@ -374,7 +392,7 @@ fn joined_text(blocks: &[Value]) -> String {
         .join("\n\n")
 }
 
-fn openai_messages(system: &str, messages: &[Value]) -> Vec<Value> {
+fn openai_messages(system: &str, messages: &[Value], kind: Kind) -> Vec<Value> {
     let mut out = vec![json!({"role": "system", "content": system})];
     for message in messages {
         let blocks = message["content"]
@@ -395,6 +413,17 @@ fn openai_messages(system: &str, messages: &[Value]) -> Vec<Value> {
                 })
                 .collect();
             let mut msg = json!({"role": "assistant", "content": text});
+            if kind == Kind::OpenCodeGo {
+                let reasoning = blocks
+                    .iter()
+                    .filter(|b| b["type"] == "thinking")
+                    .filter_map(|b| b["thinking"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !reasoning.is_empty() {
+                    msg["reasoning_content"] = Value::String(reasoning);
+                }
+            }
             if !calls.is_empty() {
                 msg["tool_calls"] = Value::Array(calls);
             }
@@ -438,7 +467,7 @@ fn openai_body(req: &Request) -> Value {
         "stream": true,
         "stream_options": {"include_usage": true},
         "tools": tools,
-        "messages": openai_messages(&req.system, &req.messages),
+        "messages": openai_messages(&req.system, &req.messages, req.provider.kind),
     })
 }
 
@@ -453,6 +482,7 @@ struct ToolCall {
 /// Anthropic client produces.
 #[derive(Default)]
 pub struct OpenAiAccumulator {
+    reasoning: String,
     text: String,
     calls: Vec<ToolCall>,
     finish_reason: Option<String>,
@@ -476,6 +506,9 @@ impl OpenAiAccumulator {
             self.finish_reason = Some(reason.to_string());
         }
         let delta = &choice["delta"];
+        if let Some(reasoning) = delta["reasoning_content"].as_str() {
+            self.reasoning.push_str(reasoning);
+        }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let index = call["index"].as_u64().unwrap_or(0) as usize;
             if self.calls.len() <= index {
@@ -504,6 +537,9 @@ impl OpenAiAccumulator {
             return Err("The connection closed before the reply finished.".to_string());
         };
         let mut content = Vec::new();
+        if !self.reasoning.is_empty() {
+            content.push(json!({"type": "thinking", "thinking": self.reasoning}));
+        }
         if !self.text.trim().is_empty() {
             content.push(json!({"type": "text", "text": self.text}));
         }
@@ -531,7 +567,7 @@ impl OpenAiAccumulator {
                 _ => "end_turn",
             }
         };
-        if content.is_empty() {
+        if !content.iter().any(|b| b["type"] != "thinking") {
             content.push(json!({"type": "text", "text": "(no reply)"}));
         }
         Ok(Reply {
@@ -553,6 +589,7 @@ mod tests {
             system: "be strict".into(),
             tools: json!([{"name": "save_notes", "description": "d", "input_schema": {"type": "object"}}]),
             messages,
+            session_id: 0,
         }
     }
 
@@ -720,6 +757,42 @@ mod tests {
     }
 
     #[test]
+    fn keeps_reasoning_content_for_the_next_turn() {
+        let (reply, text) = replay_openai(&[
+            json!({"choices": [{"delta": {"reasoning_content": "think "}}]}),
+            json!({"choices": [{"delta": {"reasoning_content": "more"}}]}),
+            json!({"choices": [{"delta": {"content": "ok"}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]);
+        assert_eq!(text, "ok");
+        assert_eq!(
+            reply.content,
+            vec![
+                json!({"type": "thinking", "thinking": "think more"}),
+                json!({"type": "text", "text": "ok"}),
+            ]
+        );
+        let req = request(
+            Kind::OpenCodeGo,
+            vec![
+                json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
+                json!({"role": "assistant", "content": reply.content}),
+                json!({"role": "user", "content": [{"type": "text", "text": "again"}]}),
+            ],
+        );
+        assert_eq!(
+            openai_body(&req)["messages"][2]["reasoning_content"],
+            "think more"
+        );
+        let other = request(Kind::OpenAi, req.messages);
+        assert!(
+            openai_body(&other)["messages"][2]
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn chat_completions_length_limit_and_errors() {
         let (reply, _) = replay_openai(&[
             json!({"choices": [{"delta": {"content": "half"}}]}),
@@ -765,6 +838,12 @@ mod tests {
         assert_eq!(chat_models(Kind::OpenRouter, &or), ["a/tools"]);
         assert_eq!(chat_models(Kind::OpenRouter, &plain), ["a", "b"]);
         assert_eq!(chat_models(Kind::Local, &plain), ["a", "b"]);
+        let go = json!({"data": [
+            {"id": "deepseek-v4.1-flash", "type": "chat", "capabilities": {"tools": {"supported": true}}},
+            {"id": "decision-1", "type": "decision", "capabilities": {"tools": {"supported": true}}},
+            {"id": "chat-no-tools", "type": "chat", "capabilities": {"tools": {"supported": false}}}
+        ]});
+        assert_eq!(chat_models(Kind::OpenCodeGo, &go), ["deepseek-v4.1-flash"]);
         assert!(chat_models(Kind::Anthropic, &json!({"error": "x"})).is_empty());
     }
 }

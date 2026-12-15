@@ -19,7 +19,7 @@ Tell Socratui what you want to learn. The tutor splits the topic into subskills 
 >    repo and run `cargo install --path .`.
 > 2. Make sure `socratui` is on my PATH.
 > 3. Tell me to run `socratui` in a terminal. On first start it asks which
->    model to use, unless ANTHROPIC_API_KEY, OPENAI_API_KEY, HF_TOKEN or OPENROUTER_API_KEY is set.
+>    model to use, unless ANTHROPIC_API_KEY, OPENAI_API_KEY, HF_TOKEN, OPENROUTER_API_KEY or OPENCODE_API_KEY is set.
 >
 > Don't change anything else.
 > ```
@@ -33,7 +33,7 @@ Tell Socratui what you want to learn. The tutor splits the topic into subskills 
 - **It remembers you.** Topics, levels, sessions and the tutor's own notes live in one SQLite file. A new session starts with the skill map, the notes and the end of the last session. The tutor knows where you were without resending every old conversation.
 - **Concepts get reviewed as well as cards.** Each concept you have learnt comes due on a spaced schedule. A review is a short Socratic session on the due concepts. The tutor grades your recall, which sets the next due date, and lowers the level if you've lost it.
 - **Flashcards come from your own work.** The tutor makes cards from what you have worked through, never from material you haven't met. Review them in the app, or export them to Anki.
-- **You choose the model:** Claude, OpenAI, open models through Hugging Face, hundreds of models through OpenRouter, or a model on your own machine through llama.cpp.
+- **You choose the model:** Claude, OpenAI, open models through Hugging Face, hundreds of models through OpenRouter, coding models with an OpenCode Go subscription, or a model on your own machine through llama.cpp.
 - **The keyboard comes first, and the keys follow vim:** `j` `k`, `gg` `G`, `h` back and `l` open, `dd` to delete, and a normal mode in the chat for moving around the lesson. Each screen lists its keys along the bottom.
 
 ## Learning
@@ -96,7 +96,7 @@ The plan can also suggest tracks to branch out into. `b` follows a track, and it
 
 ## Models
 
-**On first start,** Socratui uses the first of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HF_TOKEN` or `OPENROUTER_API_KEY` it finds. With none set, it asks you to:
+**On first start,** Socratui uses the first of `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HF_TOKEN`, `OPENROUTER_API_KEY` or `OPENCODE_API_KEY` it finds. With none set, it asks you to:
 
 1. Pick a provider.
 2. Paste the key, or give the server's address.
@@ -106,7 +106,7 @@ Later, press `s` for settings and `Enter` on *Model* to open the same dialog. Th
 
 ![First start with no key set: choosing a local model, then switching to Anthropic with a key](docs/media/setup.svg)
 
-**`m` switches the model** from any screen, in the middle of a lesson too. The picker asks the provider which models it offers (for Hugging Face and OpenRouter, only those that support tool calls), and shows a built-in list until the answer arrives. Type to filter, `Ctrl+N` and `Ctrl+P` move, and `Enter` uses the highlighted model, or the name you typed when nothing matches.
+**`m` switches the model** from any screen, in the middle of a lesson too. The picker asks the provider which models it offers (for Hugging Face, OpenRouter and OpenCode Go, only those that support tool calls), and shows a built-in list until the answer arrives. Type to filter, `Ctrl+N` and `Ctrl+P` move, and `Enter` uses the highlighted model, or the name you typed when nothing matches.
 
 ![m opens the model picker: moving through the provider's models, then filtering to Sonnet](docs/media/model.svg)
 
@@ -117,6 +117,7 @@ Later, press `s` for settings and `Enter` on *Model* to open the same dialog. Th
 | Hugging Face | token | `openai/gpt-oss-120b` |
 | OpenRouter | API key | `anthropic/claude-sonnet-5.5` |
 | Local model | server address, `http://localhost:8080/v1` by default | whatever the server loaded |
+| OpenCode Go | subscription API key | `deepseek-v4.1-flash` |
 
 > [!NOTE]
 > **The model must support tool calls,** because the tutor changes the skill map, cards and notes through them. For llama.cpp, start the server with `llama-server -m model.gguf --jinja`. The Local option works with any server that speaks OpenAI's chat completions API without a key, such as Ollama. Small models follow the method less reliably than large ones.

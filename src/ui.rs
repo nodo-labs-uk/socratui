@@ -914,7 +914,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal) {
         Modal::Settings(_) | Modal::AnkiWeb(_) => 11,
         _ => 8,
     };
-    // The provider buttons need 76 columns once there are five of them.
+    // The provider buttons wrap when the dialog is narrower than 76 columns.
     let width = match modal {
         Modal::Setup(_) => 76,
         Modal::Settings(_) => 60,
