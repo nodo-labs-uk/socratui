@@ -13,15 +13,17 @@ pub enum Kind {
     OpenRouter,
     /// A llama.cpp server, or any other server with an OpenAI-style API.
     Local,
+    OpenCodeGo,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Anthropic,
         Kind::OpenAi,
         Kind::HuggingFace,
         Kind::OpenRouter,
         Kind::Local,
+        Kind::OpenCodeGo,
     ];
 
     fn id(self) -> &'static str {
@@ -31,6 +33,7 @@ impl Kind {
             Kind::HuggingFace => "huggingface",
             Kind::OpenRouter => "openrouter",
             Kind::Local => "local",
+            Kind::OpenCodeGo => "opencode-go",
         }
     }
 
@@ -41,6 +44,7 @@ impl Kind {
             Kind::HuggingFace => "Hugging Face",
             Kind::OpenRouter => "OpenRouter",
             Kind::Local => "Local model",
+            Kind::OpenCodeGo => "OpenCode Go",
         }
     }
 
@@ -53,6 +57,9 @@ impl Kind {
                 "Many models behind one key. Needs an API key from openrouter.ai/keys."
             }
             Kind::Local => "A llama.cpp server on this machine, or any OpenAI-style URL.",
+            Kind::OpenCodeGo => {
+                "Coding models through an OpenCode Go subscription. Needs an API key from opencode.ai/console."
+            }
         }
     }
 
@@ -63,6 +70,7 @@ impl Kind {
             Kind::HuggingFace => "https://router.huggingface.co/v1",
             Kind::OpenRouter => "https://openrouter.ai/api/v1",
             Kind::Local => "http://localhost:8080/v1",
+            Kind::OpenCodeGo => "https://opencode.ai/inference/go/openai/v1",
         }
     }
 
@@ -84,6 +92,13 @@ impl Kind {
                 "openai/gpt-oss-120b",
             ],
             Kind::Local => &[],
+            Kind::OpenCodeGo => &[
+                "deepseek-v4.1-flash",
+                "glm-5.3",
+                "kimi-k3.1-pro",
+                "step-5",
+                "hy4-flash",
+            ],
         }
     }
 
@@ -95,6 +110,7 @@ impl Kind {
             Kind::OpenRouter => "anthropic/claude-sonnet-5.5",
             // llama-server answers with whichever model it loaded.
             Kind::Local => "local",
+            Kind::OpenCodeGo => "deepseek-v4.1-flash",
         }
     }
 }
@@ -124,6 +140,7 @@ impl Provider {
             ("OPENAI_API_KEY", Kind::OpenAi),
             ("HF_TOKEN", Kind::HuggingFace),
             ("OPENROUTER_API_KEY", Kind::OpenRouter),
+            ("OPENCODE_API_KEY", Kind::OpenCodeGo),
         ]
         .into_iter()
         .find_map(|(name, kind)| get(name).map(|key| Self::new(kind, key.trim())))
@@ -235,6 +252,33 @@ mod tests {
         let both =
             |name: &str| matches!(name, "HF_TOKEN" | "OPENROUTER_API_KEY").then(|| "k".to_string());
         assert_eq!(Provider::from_env(both).unwrap().kind, Kind::HuggingFace);
+    }
+
+    #[test]
+    fn detects_opencode_go_after_the_other_keys() {
+        let only = |name: &str| (name == "OPENCODE_API_KEY").then(|| " oc_sk_test ".to_string());
+        let provider = Provider::from_env(only).unwrap();
+        assert_eq!(provider.kind, Kind::OpenCodeGo);
+        assert_eq!(provider.key, "oc_sk_test");
+        assert_eq!(
+            provider.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(provider.model, "deepseek-v4.1-flash");
+
+        let both = |name: &str| {
+            matches!(name, "OPENCODE_API_KEY" | "OPENROUTER_API_KEY").then(|| "k".to_string())
+        };
+        assert_eq!(Provider::from_env(both).unwrap().kind, Kind::OpenRouter);
+    }
+
+    #[test]
+    fn an_opencode_go_config_survives_save_and_load() {
+        let path = std::env::temp_dir().join(format!("socratui-go-{}.json", std::process::id()));
+        let provider = Provider::new(Kind::OpenCodeGo, "oc_sk_test");
+        provider.save(&path).unwrap();
+        assert_eq!(Provider::load(&path), Some(provider));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -1545,6 +1545,7 @@ impl App {
                 system: chat.system.clone(),
                 tools: tutor::tools(chat.mode),
                 messages: chat.messages.clone(),
+                session_id: chat.session_id,
             },
             chat.turn_id,
             self.tx.clone(),
@@ -2041,6 +2042,22 @@ pub(crate) mod tests {
         assert_eq!(config(&app)["provider"], "local");
         press(&mut app, KeyCode::Esc);
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn setup_adds_an_opencode_go_key_and_default_model() {
+        let mut app = app_in("opencode-go-setup", None, false);
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('6'));
+        type_text(&mut app, "oc_sk_test");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let v = config(&app);
+        assert_eq!(v["provider"], "opencode-go");
+        assert_eq!(v["base_url"], "https://opencode.ai/inference/go/openai/v1");
+        assert_eq!(v["key"], "oc_sk_test");
+        assert_eq!(v["model"], "deepseek-v4.1-flash");
     }
 
     #[test]
